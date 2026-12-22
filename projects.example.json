@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "projects": [
+    {
+      "repo": "owner/example-project",
+      "track": "releases",
+      "audited_tag": "v1.0.0",
+      "audited_sha": "0000000000000000000000000000000000000000",
+      "audited_at": null,
+      "include_prereleases": false,
+      "trusted_authors": [],
+      "notes": "Replace with real owner/repo via `python3 gh_audit.py add ...`"
+    }
+  ]
+}

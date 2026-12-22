@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="288" viewBox="0 0 1200 288" role="img" aria-labelledby="title description">
+  <title id="title">gh-audit</title>
+  <desc id="description">Review the changes between your approved revision and the next release.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2=".3">
+      <stop stop-color="#0b1626"/><stop offset="1" stop-color="#102c37"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#9ad7e7" opacity=".19"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="288" rx="22" fill="url(#background)"/>
+  <rect x="600" width="600" height="288" rx="22" fill="url(#grid)"/>
+  <g font-family="DejaVu Sans Mono,monospace">
+    <text x="64" y="65" font-size="17" letter-spacing="3.5" fill="#66e5c4">GITHUB RELEASE REVIEW</text>
+    <text x="59" y="162" font-size="93" letter-spacing="-5" font-weight="bold" fill="#f3f8ff">gh<tspan fill="#66e5c4">-</tspan>audit</text>
+    <text x="65" y="223" font-size="23" fill="#c6d6e5">Inspect the diff before you update.</text>
+    <g stroke-width="5" stroke-linecap="round" fill="none">
+      <path d="M673 144H1109" stroke="#7195ae"/>
+      <path d="M744 144C802 144 785 76 842 76H939C995 76 980 144 1037 144" stroke="#68e8c6"/>
+      <g fill="#102535" stroke="#68e8c6">
+        <circle cx="744" cy="144" r="15"/><circle cx="842" cy="76" r="10"/><circle cx="939" cy="76" r="10"/>
+      </g>
+      <circle cx="1037" cy="144" r="15" stroke="#ffc075" fill="#102535"/>
+      <circle cx="1037" cy="144" r="30" stroke="#ffc075" stroke-width="2" opacity=".55"/>
+    </g>
+    <g text-anchor="middle" font-size="16" letter-spacing="2">
+      <text x="744" y="212" fill="#68e8c6">APPROVED</text>
+      <text x="1037" y="212" fill="#ffc075">CANDIDATE</text>
+      <text x="891" y="133" font-size="38" fill="#f49098">−<tspan fill="#68e8c6">+</tspan></text>
+    </g>
+  </g>
+</svg>

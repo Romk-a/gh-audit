@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.patch
+diffs/
+projects.json
+.venv/
+*.gh-audit.sqlite3*
+.env
+.env.*
+*.report.json
+*.sqlite3*
+.mypy_cache/
+.pytest_cache/
+.DS_Store

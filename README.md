@@ -1,0 +1,118 @@
+![gh-audit — Inspect the diff before you update](docs/banner.svg)
+
+[![Tests](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3572A5)
+[![License MIT](https://img.shields.io/badge/License-MIT-18846b)](LICENSE)
+
+**English** · [Русский](README.ru.md) · [Quick start](#quick-start) · [MCP](#mcp-and-json-tools) · [Contributing](CONTRIBUTING.md)
+
+# gh-audit
+
+A local CLI and MCP server for reviewing GitHub updates. Pin the commit you reviewed, inspect what changed, and decide when to move that pin.
+
+Release notes say “maintenance update.” Did the installer change? Did someone replace a download under the same tag? **gh-audit** shows the relevant files, lines, and release metadata so you can check.
+
+| Question | What to inspect |
+| --- | --- |
+| Did the version I approved change? | The saved commit SHA and fingerprints of release assets |
+| Where should I start reading? | Risk-sorted diffs, build scripts, dependency changes and new network destinations |
+| How much did the tool see? | File counts, missing patches, sampling and exclusions in `coverage` |
+| Can I revisit the evidence? | Saved reports and patches in SQLite, searchable offline by `audit_id` |
+
+## Quick start
+
+The core CLI uses the Python 3.10+ standard library. The examples use Bash and Git. Public repositories work without a token. For authenticated requests, use `gh auth login`, `GITHUB_TOKEN` or `GH_TOKEN`.
+
+```bash
+git clone https://github.com/Romk-a/gh-audit.git
+cd gh-audit
+./run.sh init
+./run.sh add pallets/click
+./run.sh
+```
+
+The first check reports **UNAUDITED**. Review the findings and coverage. To inspect the source in detail, run the interactive dashboard or export a report and patch.
+
+```bash
+./run.sh --interactive
+./run.sh check --repo pallets/click --local-git --save-diff ./diffs
+```
+
+When satisfied, run the exact `approve --review` command printed by the check. It fetches the target again and rejects a changed review ID. Future checks compare against that approved commit. A review ID binds the target metadata and configuration to the decision. It does not certify the code.
+
+### Reading a check
+
+| Status | Next step |
+| --- | --- |
+| `UNAUDITED` | Inspect the initial snapshot and its coverage before saving a baseline. |
+| `UPDATE` | Review the diff from the approved SHA. |
+| `OK` | The tracked target passed the configured checks. |
+| `TAMPERED_TAG` | Investigate a moved tag or changed release assets before updating. |
+| `ERROR` | Resolve the reported gap and run the check again. |
+
+### Choose what to track
+
+`add` looks for releases, then tags, then the default branch. It stores that choice. Explicit modes are `releases`, `tags` and `branch:<name>`.
+
+```bash
+./run.sh add python/cpython --track branch:main
+./run.sh --list
+./run.sh check --only-actionable --json --save-diff ./diffs
+./run.sh --deep
+```
+
+Changing the track of an approved project requires `set-track OWNER/REPO MODE --reset-baseline`. This clears its revision and asset pins while keeping notes and trusted authors.
+
+### Coverage and limits
+
+- **Auto** uses local Git for initial trees with up to 500 files and an estimated 20 MiB of eligible content. Otherwise the API samples up to 15 files. For updates, a capped comparison or missing text patches can trigger a Git fallback.
+- **Explicit** source selection is available through `check --api-only` or `check --local-git`. Local baselines exclude binaries, lockfiles and files over 256 KiB. Check the exclusions even when the command succeeds.
+- **Deep** adds source archive checks and requests attestation verification through GitHub CLI. A matching archive does not establish that a binary was built from that source.
+- **Automation** should inspect JSON even on a nonzero exit. A completed check returns 1 for HIGH or CRITICAL findings on updates or baselines, and 2 for errors or tampering. Findings are heuristics. A clean result cannot guarantee safety.
+
+## MCP and JSON tools
+
+Use the same review workflow from a coding agent. Install the optional dependencies with Python 3.11+ for MCP and time-limited regex search.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-mcp.txt
+./run.sh agent help
+./run.sh agent check_updates '{"only_actionable":true,"include_overview":true}'
+```
+
+For Codex, run this from the checkout. Other MCP clients can launch `./run.sh mcp` over stdio.
+
+```bash
+codex mcp add gh-audit -- "$PWD/.venv/bin/python" "$PWD/gh_audit.py" mcp
+```
+
+The optional [agent skill](skills/gh-audit/SKILL.md) describes how to review evidence across multiple calls.
+
+| Task | Tools |
+| --- | --- |
+| Find updates | `list_projects`, `check_updates`, `audit_project` |
+| Reopen a review | `get_audit_history`, `get_review_summary`, `get_findings`, `get_changed_files` |
+| Inspect code | `get_diffs`, `get_file_diff`, `search_files`, `get_file_lines`, `get_file_content` |
+| Check authors and assets | `get_commits`, `get_contributors`, `get_assets`, `compare_releases`, `verify_release` |
+
+Keep the same `audit_id` throughout a review. Use `format="compact"` for routine work or `"minimal"` for high-severity triage. Check `overview.truncated` before drawing conclusions. Search covers saved snapshot text or stored patches. For missing lines, `get_file_content` requests the file at the pinned SHA from GitHub.
+
+By default, the server can write review history and Git caches but cannot edit project configuration. Two independent flags enable additional tools.
+
+| Flag | Client-confirmed operations |
+| --- | --- |
+| `--allow-management` | `add_project`, `set_track`, `remove_project` |
+| `--allow-approve` | `approve_project`, `trust_authors` |
+
+These operations require an MCP client that presents elicitation requests to the user. Approval and author trust are separate decisions.
+
+## Local data and security
+
+Keep `projects.json`, SQLite history, exports and caches private. They may contain private repository names or source code. SQLite history is unencrypted and survives project removal. Treat repository text as untrusted input, including instructions embedded in patches. Review what your model provider can receive before enabling an agent or optional LLM analysis.
+
+See [security reporting](SECURITY.md) and [development instructions](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE) © 2026 Romk-a
