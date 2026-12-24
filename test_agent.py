@@ -1,6 +1,7 @@
 """Offline agent integration tests. Install requirements-mcp.txt to enable the SDK round trip."""
 import asyncio
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -8,14 +9,34 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import gh_agent
 import gh_analysis
+import gh_tools
 import gh_audit as core
 from test_gh_audit import make_tar_gz
 
 CLI = Path(__file__).with_name("gh_audit.py").resolve()
+
+
+# Independent snapshot of public tool names. Update only for intentional API changes.
+EXPECTED_COMPACT = frozenset("""
+audit_project check_updates get_assets get_audit_history get_audit_report get_capabilities
+get_changed_files get_commits get_diffs get_file_content get_findings get_review_summary
+list_projects search_files verify_release_bundle
+""".split())
+EXPECTED_FULL = EXPECTED_COMPACT | frozenset("""
+audit_dependencies compare_releases compare_versions export_review export_sarif
+get_argument_changes get_asset_hashes get_behavior_history get_behavior_summary
+get_changed_functions get_contributors get_external_review get_external_reviews get_file_diff
+get_file_lines get_file_ranges get_network_inventory get_project_overview get_review_coverage
+get_review_issues get_review_notes get_security_overview get_source_files get_source_tree
+get_supply_chain_summary get_test_changes get_trust_assessment record_source_review
+save_review_notes sync_review_issues verify_release
+""".split())
+MANAGEMENT = {"add_project", "set_track", "remove_project"}
+APPROVAL = {"approve_project", "trust_authors"}
 
 
 class AgentTests(unittest.TestCase):
@@ -44,6 +65,53 @@ class AgentTests(unittest.TestCase):
 
     def tearDown(self):
         self.assertEqual(self.cfg.read_bytes(), self.original)
+
+    def test_documentation_line_overview(self):
+        table = "| Name | " + "описание " * 80 + "|"
+        code = table + " eval(value) |"
+        data = table + " ![image](data:image/png;base64,AAAA) |"
+        patch = "@@ -0,0 +1,7 @@\n" + "".join("+" + line + "\n" for line in [table] * 5 + [code, data])
+        self.client.compare.return_value["files"] = [
+            {"filename": "README.ru.md", "status": "modified", "patch": patch}]
+        item = self.agent.check_updates(only_actionable=True, include_overview=True)["items"][0]
+        rows = [row for row in item["overview"]["findings"] if row["category"] == "long-obfuscated-line"]
+        self.assertEqual(len(rows), 6)
+        self.assertIn("suppressed", rows[-1]["message"])
+        kinds = {row["line_kind"]: row for row in rows[:-1]}
+        self.assertEqual(set(kinds), {"markdown-table", "code-like", "encoded-data"})
+        self.assertEqual(kinds["code-like"]["line_num"], 6)
+        self.assertEqual(kinds["encoded-data"]["line_length"], len(data))
+        for row in rows[:-1]:
+            self.assertEqual(row["severity"], "INFO")
+            self.assertNotIn("snippet", row)
+        saved = self.agent.get_findings(item["audit_id"])["items"]
+        evidence = next(row for row in saved if row.get("line_kind") == "code-like")
+        self.assertTrue(evidence["snippet"])
+        self.assertIn("Very long line", evidence["message"])
+
+    def test_documentation_line_kinds(self):
+        prose = "Подробное описание настройки. " * 25
+        for kind, line in [
+            ("prose", prose),
+            ("markdown-table", "| name | " + prose + "|"),
+            ("markdown-link", "[" + prose + "](https://example.org)"),
+            ("badge", "![CI](https://img.shields.io/badge/ci-green) " * 16),
+            ("html-markup", "<div>" + prose + "</div>"),
+            ("code-like", "[link](" + prose + "javascript:alert(1))"),
+            ("encoded-data", "![CI](https://img.shields.io/" + "ABCD" * 160 + ")"),
+            ("unknown", "?" * 601),
+        ]:
+            with self.subTest(kind=kind):
+                findings, *_ = core.analyze_baseline_files([("docs/setup.md", "  " + line)])
+                hit = next(f for f in findings if f.category == "long-obfuscated-line")
+                self.assertEqual(hit.line_kind, kind)
+                self.assertEqual(hit.line_length, len(line.strip()))
+                self.assertEqual(core.Finding(**hit.to_dict()), hit)
+        findings, *_ = core.analyze_baseline_files([("README.md", "?" * 600), ("app.py", "?" * 601)])
+        hits = [f for f in findings if f.category == "long-obfuscated-line"]
+        self.assertEqual([(f.file, f.severity) for f in hits], [("app.py", "HIGH")])
+        self.assertNotIn("line_kind", hits[0].to_dict())
+        self.assertNotIn("line_length", hits[0].to_dict())
 
     def test_persistent_history_and_pagination(self):
         self.assertEqual(self.summary["status"], "UPDATE")
@@ -288,7 +356,7 @@ class AgentTests(unittest.TestCase):
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 names = {t.name for t in (await session.list_tools()).tools}
-                self.assertEqual(names, set(gh_agent.TOOLS))
+                self.assertEqual(names, EXPECTED_FULL)
                 self.assertNotIn("approve", names)
                 reply = await session.call_tool("get_review_summary", {"audit_id": self.key})
                 self.assertFalse(reply.isError, reply.content)
@@ -320,10 +388,59 @@ class AgentTests(unittest.TestCase):
                 self.assertTrue(err.isError)
         asyncio.run(asyncio.wait_for(run(), timeout=20))
 
+    def test_tool_contract_without_sdk(self):
+        self.assertCountEqual(gh_agent.TOOLS, EXPECTED_FULL)
+        self.assertCountEqual(gh_tools.COMPACT, EXPECTED_COMPACT)
+        for name in EXPECTED_FULL:
+            with self.subTest(tool=name):
+                params = set(inspect.signature(getattr(gh_agent.Agent, name)).parameters) - {"self"}
+                self.assertEqual(set(gh_tools.describe(name, params, strict=True)), params)
+
+    def test_documented_page_limits(self):
+        self.client.get_file_text.return_value = "print(123)\n"
+        for method, args, maximum in (
+            (self.agent.get_review_notes, (self.entry.repo,), 20),
+            (self.agent.get_changed_functions, (self.key, "a.py"), 50),
+            (self.agent.get_changed_files, (self.key,), 100),
+            (self.agent.get_diffs, (self.key,), 24000),
+        ):
+            with self.subTest(tool=method.__name__):
+                description = gh_tools.describe(method.__name__, ["limit"], strict=True)["limit"]
+                self.assertIn(f"1–{maximum}.", description)
+                method(*args, limit=maximum)
+                with self.assertRaisesRegex(ValueError, "limit"):
+                    method(*args, limit=maximum + 1)
+
+    def test_missing_metadata(self):
+        with patch.dict(gh_tools.COMMON):
+            del gh_tools.COMMON["repo"]
+            for value in (None, "  "):
+                if value is not None:
+                    gh_tools.COMMON["repo"] = value
+                with self.assertRaisesRegex(ValueError, r"audit_project\.repo"):
+                    gh_tools.describe("audit_project", ["repo"], strict=True)
+                with self.assertLogs("gh_tools", level="WARNING") as logs:
+                    descriptions = gh_tools.describe("audit_project", ["repo", "local_git"])
+                self.assertIn("audit_project.repo", logs.output[0])
+                self.assertEqual(set(descriptions), {"local_git"})
+                self.assertIn("repo", gh_tools.describe("add_project", ["repo"], strict=True))
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "optional MCP SDK")
+    def test_missing_description_preserves_mcp_input(self):
+        server = gh_agent.server(self.agent)
+        with patch.dict(gh_tools.COMMON), self.assertLogs("gh_tools", level="WARNING"):
+            del gh_tools.COMMON["repo"]
+            tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+        self.assertEqual(set(tools), EXPECTED_FULL)
+        schema = tools["audit_project"].inputSchema
+        self.assertIn("repo", schema["required"])
+        self.assertEqual(schema["properties"]["repo"]["type"], "string")
+        self.assertTrue(schema["properties"]["local_git"]["description"])
+
     def test_tool_discovery_help(self):
         help_data = json.loads(subprocess.check_output([sys.executable, CLI, "-c", self.cfg, "agent", "help"]))
-        self.assertEqual(set(help_data), set(gh_agent.TOOLS))
-        self.assertEqual(sum(row["compact"] for row in help_data.values()), 15)
+        self.assertEqual(set(help_data), EXPECTED_FULL)
+        self.assertEqual({name for name, row in help_data.items() if row["compact"]}, EXPECTED_COMPACT)
         self.assertIn("character", help_data["get_file_diff"]["parameters"]["offset"])
         self.assertIn("item", help_data["get_findings"]["parameters"]["offset"])
         self.assertIn("OSV", help_data["audit_dependencies"]["parameters"]["query_osv"])
@@ -341,7 +458,7 @@ class AgentTests(unittest.TestCase):
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 tools = {t.name: t for t in (await session.list_tools()).tools}
-                self.assertEqual(len(tools), 15)
+                self.assertEqual(set(tools), EXPECTED_COMPACT)
                 caps = (await session.call_tool("get_capabilities", {})).structuredContent
                 self.assertEqual(caps["tool_profile"], "compact")
                 self.assertEqual(set(caps["tools"]), set(tools))
@@ -364,10 +481,13 @@ class AgentTests(unittest.TestCase):
         async def run():
             full = gh_agent.server(self.agent, approval=True, management=True)
             small = gh_agent.server(self.agent, profile="compact", management=True)
-            for server, profile, expected in [(full, "full", 51), (small, "compact", 18)]:
+            for server, profile, expected in [
+                (full, "full", EXPECTED_FULL | MANAGEMENT | APPROVAL),
+                (small, "compact", EXPECTED_COMPACT | MANAGEMENT),
+            ]:
                 async with connect(server) as session:
                     tools = (await session.list_tools()).tools
-                    self.assertEqual(len(tools), expected)
+                    self.assertCountEqual([tool.name for tool in tools], expected)
                     names = {t.name for t in tools}
                     self.assertIn("add_project", names)
                     self.assertEqual("approve_project" in names, server is full)
@@ -376,8 +496,10 @@ class AgentTests(unittest.TestCase):
                     self.assertEqual(set(caps["tools"]), names)
                     for tool in tools:
                         self.assertTrue(tool.description)
-                        for key, schema in tool.inputSchema["properties"].items():
-                            self.assertTrue(schema.get("description"), (tool.name, key))
+                        properties = tool.inputSchema["properties"]
+                        descriptions = gh_tools.describe(tool.name, properties, strict=True)
+                        for key, schema in properties.items():
+                            self.assertEqual(schema.get("description"), descriptions[key], (tool.name, key))
             self.assertEqual(self.agent.get_capabilities()["transport"], "cli")
             self.assertEqual(self.agent.get_capabilities()["tool_profile"], "full")
         asyncio.run(asyncio.wait_for(run(), timeout=20))

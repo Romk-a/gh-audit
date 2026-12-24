@@ -87,14 +87,15 @@ The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-aud
         pages["integrations/"+slug] = client_doc(slug, name, url, method)
         pages["mcp"] += f"\n- [{name}](../integrations/{slug}/)"
     pages["mcp"] = pages["mcp"].replace("<!-- compact-tools -->",
-                                        ", ".join(f"`{name}`" for name in gh_tools.COMPACT))
+                                        f"**{len(gh_tools.COMPACT)} of {len(gh_agent.TOOLS)} default tools**\n\n"
+                                        + ", ".join(f"`{name}`" for name in gh_tools.COMPACT))
     tools = {}
     api = "# MCP and JSON tool reference\n\nGenerated from the default tools. Management and approval are opt-in. [Machine-readable index](../tools.json).\n"
     for name in sorted(gh_agent.TOOLS):
         fn = getattr(gh_agent.Agent, name)
         sig = inspect.signature(fn)
         usage = name + str(sig.replace(parameters=list(sig.parameters.values())[1:]))
-        parameters = gh_tools.describe(name, list(sig.parameters)[1:])
+        parameters = gh_tools.describe(name, list(sig.parameters)[1:], strict=True)
         compact = name in gh_tools.COMPACT
         tools[name] = dict(usage=usage, description=inspect.getdoc(fn), parameters=parameters, compact=compact)
         profiles = "Full and compact" if compact else "Full only"

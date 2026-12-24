@@ -150,11 +150,14 @@ class Finding:
     message: str
     snippet: str = ""
     side: str | None = None
+    line_kind: str | None = None
+    line_length: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         row = dataclasses.asdict(self)
-        if self.side is None:
-            row.pop("side")
+        for key in ("side", "line_kind", "line_length"):
+            if row[key] is None:
+                row.pop(key)
         return row
 
 
@@ -383,6 +386,7 @@ def cap_repeated_findings(findings: list[Finding], max_per_file_cat: int = 5) ->
     kept: list[Finding] = []
     counts: dict[tuple[str, str], int] = {}
     overflow: dict[tuple[str, str], int] = {}
+    replaceable: dict[str, list[int]] = {}
     for fd in findings:
         if fd.side is not None:
             # Keep every change coordinate for get_findings and function-level review.
@@ -391,9 +395,15 @@ def cap_repeated_findings(findings: list[Finding], max_per_file_cat: int = 5) ->
         key = (fd.file, fd.category)
         cur = counts.get(key, 0) + 1
         counts[key] = cur
+        priority = fd.line_kind in ("code-like", "encoded-data")
         if cur <= max_per_file_cat:
+            if fd.line_kind and not priority:
+                replaceable.setdefault(fd.file, []).append(len(kept))
             kept.append(fd)
         else:
+            # Keep late code/data examples even after a run of Markdown rows.
+            if priority and replaceable.get(fd.file):
+                kept[replaceable[fd.file].pop()] = fd
             overflow[key] = overflow.get(key, 0) + 1
     for (fname, cat), extra in overflow.items():
         kept.append(
@@ -521,6 +531,32 @@ def keychain_changes(filename, rows):
     return [hit for hit in keychain_access(filename, context) if hit.line_num in added]
 
 
+def _doc_line_kind(line: str) -> str:
+    """Describe a long, stripped documentation line without judging its safety."""
+    # Inspect the entire line before recognizing presentation markup.
+    if re.search(r"(?i)\b(?:eval|exec|atob|btoa|Function)\s*\(|javascript\s*:|<script\b|"
+                 r"\bon(?:error|load|click)\s*=|\b(?:curl|wget)\b[^|\n]{0,256}\|\s*(?:ba)?sh\b", line):
+        return "code-like"
+    if re.search(r"(?i);base64,|[a-z0-9+/]{300}|(?:%[0-9a-f]{2}){40}", line, re.ASCII):
+        return "encoded-data"
+    if re.search(r"(?i)\b(?:def|function)\s+\w+\s*\(|\b(?:const|let|var)\s+\w+\s*=|\x60{3}", line):
+        return "code-like"
+    lower = line.lower()
+    if ("![" in line or "<img" in lower) and any(
+        marker in lower for marker in ("shields.io/", "badge.svg", "/badge/", "badgen.net/")
+    ):
+        return "badge"
+    if line.count("|") >= 2 and (line.startswith("|") or line.endswith("|") or " | " in line):
+        return "markdown-table"
+    if ("[" in line and "](" in line and ")" in line) or "<https://" in lower or "<http://" in lower:
+        return "markdown-link"
+    if re.search(r"<[a-zA-Z][\w:-]*(?:\s|/?>)", line):
+        return "html-markup"
+    if re.search(r"\b\w+\s+\w+\s+\w+", line):
+        return "prose"
+    return "unknown"
+
+
 def _scan_code_lines(
     filename: str,
     lines: list[tuple[int, str]],
@@ -532,6 +568,7 @@ def _scan_code_lines(
 ) -> None:
     """Run added-line heuristic rules, Trojan Source Unicode checks, and extract URLs/IPs."""
     doc_or_test = is_doc_or_test_path(filename)
+    documentation = classify_file_kind(filename) == "doc"
     l10n = is_localization_path(filename)
     lockfile = is_lockfile(filename)
 
@@ -602,6 +639,8 @@ def _scan_code_lines(
                     line_num=line_no,
                     message=f"{prefix}Very long line ({len(stripped)} chars) — possible minified/obfuscated payload",
                     snippet=stripped[:140] + "...",
+                    line_kind=_doc_line_kind(stripped) if documentation else None,
+                    line_length=len(stripped) if documentation else None,
                 )
             )
 

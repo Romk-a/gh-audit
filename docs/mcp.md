@@ -22,11 +22,11 @@ After restarting the client, ask it to call get_capabilities, then list_projects
 
 With version 1.1.0 or later, start a focused review session with `gh-audit-mcp mcp --profile compact`. For clients that run the installed command, set the argument list to `["mcp", "--profile", "compact"]`. For uvx, use `["gh-audit-mcp", "mcp", "--profile", "compact"]`. If an MCPB client supports extra arguments, append `--profile compact` after `server.py`. Restart the client and confirm `get_capabilities.tool_profile` and `tools`.
 
-The compact profile exposes 15 tools for checking projects, reading evidence and verifying release bundles.
+The compact profile provides tools for checking projects, reading evidence and verifying release bundles.
 
 <!-- compact-tools -->
 
-Use the default `--profile full` for all 46 tools, including review notes, dependency analysis, exports and comparisons. Management and approval each require their own flag in both profiles. Compact is a tool selection setting. It does not prevent network access, caching or saving audits. Trust criteria and the format of a review overview are independent settings.
+Use the default `--profile full` for the complete default tool set, including review notes, dependency analysis, exports and comparisons. Management and approval each require their own flag in both profiles. Compact is a tool selection setting. It does not prevent network access, caching or saving audits. Trust criteria and the format of a review overview are independent settings.
 
 ## Choose the next tool
 

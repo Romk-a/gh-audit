@@ -36,12 +36,19 @@ usage() {
   ./run.sh remove owner/repo
   ./run.sh check ...
   ./run.sh agent list_projects
+  ./run.sh test [test_agent ...]  Запустить тесты в окружении проекта
   ./run.sh watch --once
 EOF
 }
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
+        test)
+            shift
+            cd "$SCRIPT_DIR"
+            printf 'Python: %s\n' "$PYTHON" >&2
+            exec "$PYTHON" -m unittest -v "$@"
+            ;;
         watch)
             shift
             exec "$PYTHON" "${SCRIPT_DIR}/gh_watch.py" -c "$CONFIG" "$@"

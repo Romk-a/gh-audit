@@ -1,5 +1,23 @@
 """Shared discovery metadata for MCP, the JSON CLI and the static reference."""
 
+import logging
+
+LOG = logging.getLogger(__name__)
+
+MAX_ITEMS = 100
+MAX_CHARS = 24000
+MAX_CONTEXT = 3
+OVERVIEW_MIN = 512
+OVERVIEW_MAX = 100000
+SEARCH_MIN = 1024
+PAGE_LIMITS = {
+    "check_updates": 20,
+    "get_review_notes": 20,
+    "sync_review_issues": 20,
+    "get_changed_functions": 50,
+}
+
+
 COMPACT = (
     "get_capabilities", "list_projects", "check_updates", "audit_project",
     "get_audit_history", "get_review_summary", "get_findings", "get_changed_files",
@@ -19,7 +37,6 @@ COMMON = {
     "paths": "Exact audited paths in requested order. Overrides kinds.",
     "side": "base for the approved revision or target for the candidate.",
     "offset": "Zero-based item index. Resume with next_offset.",
-    "limit": "Items per page, 1–100.",
     "status": "active, all, or one issue state from get_capabilities.statuses.",
     "verdict": "Nonempty review conclusion up to 2048 characters. Does not approve a release.",
     "findings": "Up to 50 issues. Supply title and severity for new issues or issue_id for updates.",
@@ -36,10 +53,10 @@ COMMON = {
     "include_overview": "Include findings, changed files and commits. Check overview.truncated.",
     "local_git": "auto selects Git when useful, true forces local Git, false uses the GitHub API only.",
     "format": "Overview style when requested. compact groups signals, minimal prioritizes risks, full expands details.",
-    "max_chars": "Character budget per compact or minimal overview, 512–100000.",
+    "max_chars": f"Character budget per compact or minimal overview, {OVERVIEW_MIN}–{OVERVIEW_MAX}.",
     "severity": "CRITICAL, HIGH, MEDIUM or INFO. Empty selects all levels.",
     "kinds": "Comma-separated build, code, lockfile, test, doc or all.",
-    "context_lines": "Unchanged lines around each change or match, 0–3.",
+    "context_lines": f"Unchanged lines around each change or match, 0–{MAX_CONTEXT}.",
     "min_risk_score": "Include files at or above this nonnegative risk score.",
     "cursor": "Pass next_cursor unchanged with the same filters and offset zero.",
     "line_numbers": "Prefix stored lines with base:target line numbers.",
@@ -75,11 +92,10 @@ CHAR_PAGES = {"get_file_content", "get_file_lines", "get_file_diff", "get_diffs"
 OVERRIDES = {
     "add_project": {"repo": "GitHub owner/repo or GitHub repository URL to start tracking."},
     "get_review_notes": {"audit_id": "Optional saved audit ID for this repository. Omit for all reviews."},
-    "get_changed_functions": {"side": "base, target or both revisions.", "limit": "Functions per page, 1–50."},
+    "get_changed_functions": {"side": "base, target or both revisions."},
     "get_findings": {"path": "Exact path to filter findings. Empty selects all files."},
-    "get_diffs": {"limit": "Characters per page, 1–24000. Omit for adaptive paging.",
-                  "offset": "Zero-based character offset. Leave at zero when using cursor."},
-    "search_files": {"max_chars": "Page character budget, 1024–24000."},
+    "get_diffs": {"offset": "Zero-based character offset. Leave at zero when using cursor."},
+    "search_files": {"max_chars": f"Page character budget, {SEARCH_MIN}–{MAX_CHARS}."},
     "get_source_files": {"paths": "1–12 repository-relative paths.",
                          "offset": "Zero-based character offset applied to each file.",
                          "side": "stored reads local evidence. base and target fetch full files from GitHub."},
@@ -87,18 +103,36 @@ OVERRIDES = {
 }
 
 
-def describe(tool, parameters):
-    """Describe only the inputs actually exposed in this version of a tool."""
+def page_limit(tool):
+    if tool in CHAR_PAGES:
+        return MAX_CHARS
+    return PAGE_LIMITS.get(tool, MAX_ITEMS)
+
+
+def describe(tool, parameters, *, strict=False):
+    """Keep unknown inputs usable at runtime. Reject missing metadata in CI."""
     result = {}
+    overrides = OVERRIDES.get(tool, {})
     for key in parameters:
-        if key in OVERRIDES.get(tool, {}):
-            text = OVERRIDES[tool][key]
-        elif tool in CHAR_PAGES and key in ("offset", "limit"):
-            text = ("Zero-based character offset. Resume with next_offset." if key == "offset"
-                    else "Characters per page, 1–24000.")
-        elif key == "limit" and tool in ("check_updates", "get_review_notes", "sync_review_issues"):
-            text = "Items per page, 1–20."
+        if key in overrides:
+            text = overrides[key]
+        elif key == "limit":
+            unit = "Characters" if tool in CHAR_PAGES else "Items"
+            if tool == "get_changed_functions":
+                unit = "Functions"
+            text = f"{unit} per page, 1–{page_limit(tool)}."
+            if tool == "get_diffs":
+                text += " Omit for adaptive paging."
+        elif tool in CHAR_PAGES and key == "offset":
+            text = "Zero-based character offset. Resume with next_offset."
         else:
-            text = COMMON[key]
+            text = COMMON.get(key)
+        if not isinstance(text, str) or not text.strip():
+            message = f"Missing parameter description for {tool}.{key}"
+            if strict:
+                raise ValueError(message)
+            LOG.warning(message)
+            # Leave any native SDK description and the input type intact.
+            continue
         result[key] = text
     return result

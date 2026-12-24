@@ -7,7 +7,7 @@ Start with a small reproducible case. For a scanner change, include a line that 
 The core suite runs on Python 3.10+ with Git installed. It opens a loopback HTTP server and does not require GitHub credentials.
 
 ```bash
-python3 -m unittest discover -v
+./run.sh test
 bash -n run.sh
 ```
 
@@ -16,8 +16,12 @@ Use Python 3.11+ for MCP and regex integration tests.
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-mcp.txt
-.venv/bin/python -m unittest discover -v
+./run.sh test test_agent
 ```
+
+The wrapper uses `.venv/bin/python` when available and falls back to `python3`. Run `./run.sh test` without a module name for the entire suite. MCP tests are skipped when the SDK is absent. CI requires the SDK on Python 3.12 and 3.13.
+
+When changing public tools, update the expected names in `test_agent.py` and parameter descriptions in `gh_tools.py`. Tests and site generation reject missing descriptions. At runtime the server logs a warning and keeps the original parameter schema.
 
 ## Where to make changes
 

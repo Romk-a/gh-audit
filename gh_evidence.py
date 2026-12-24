@@ -15,6 +15,7 @@ import gh_audit as core
 import gh_bundle
 import gh_inventory
 import gh_review
+import gh_tools
 
 TOOLS = ("get_behavior_history", "compare_versions", "get_argument_changes", "get_trust_assessment",
          "export_sarif", "export_review", "get_external_reviews", "get_external_review", "get_asset_hashes")
@@ -318,8 +319,8 @@ class Evidence:
         self._report(audit_id, summary=True)
         if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
             raise ValueError("Invalid review checksum")
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 24000:
-            raise ValueError("Expected offset >= 0 and limit 1..24000")
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= gh_tools.MAX_CHARS:
+            raise ValueError(f"Expected offset >= 0 and limit 1..{gh_tools.MAX_CHARS}")
         with closing(self.db.connect()) as db:
             row = db.execute("SELECT body FROM audit_checks WHERE audit_id=? AND kind='external' AND name=?",
                              (audit_id, checksum)).fetchone()

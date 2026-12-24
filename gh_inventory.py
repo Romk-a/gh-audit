@@ -15,6 +15,7 @@ import gh_audit as core
 import gh_review
 import gh_dependencies
 import gh_bundle
+import gh_tools
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS audit_checks (
@@ -28,9 +29,9 @@ TOOLS = ("get_project_overview", "get_source_tree", "get_source_files", "record_
          "sync_review_issues", "get_audit_report")
 
 
-def page(rows, offset, limit):
+def page(rows, offset, limit, maximum=gh_tools.MAX_ITEMS):
     from gh_agent import page as paginate
-    return paginate(rows, offset, limit)
+    return paginate(rows, offset, limit, maximum)
 
 
 def domain(raw):
@@ -184,13 +185,13 @@ class Inventory:
         if not isinstance(paths, list) or not 1 <= len(paths) <= 12 or not all(isinstance(p, str) for p in paths):
             raise ValueError("Expected 1..12 file paths")
         report = self._report(audit_id)
-        limit = 24000 // len(paths)
+        limit = gh_tools.MAX_CHARS // len(paths)
         items = []
         from gh_agent import page as paginate
         for path in paths:
             if side == "stored":
                 raw = self.db.load(audit_id, path=path)
-                items.append(dict(path=path, **paginate(raw, offset, limit, 24000)))
+                items.append(dict(path=path, **paginate(raw, offset, limit, gh_tools.MAX_CHARS)))
             else:
                 items.append(self.get_file_content(audit_id, path, side, offset, limit))
         return dict(items=items, scope=side if side != "stored" else
@@ -274,9 +275,7 @@ class Inventory:
         import gh_journal
         with closing(self.db.connect()) as db:
             rows = [r for r in gh_journal.current(db, repo) if r.get("github_issue")]
-        if limit > 20:
-            raise ValueError("At most 20 requests")
-        result = page(rows, offset, limit)
+        result = page(rows, offset, limit, gh_tools.page_limit("sync_review_issues"))
         for row in result["items"]:
             number = int(row["github_issue"])
             issue = self.client.get_json(f"/repos/{repo}/issues/{number}")

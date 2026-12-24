@@ -41,8 +41,8 @@ VALID_FILE_KINDS = ("build", "code", "lockfile", "test", "doc")
 
 
 def _validate_context(context_lines):
-    if type(context_lines) is not int or not 0 <= context_lines <= 3:
-        raise ValueError("Expected context_lines 0..3")
+    if type(context_lines) is not int or not 0 <= context_lines <= gh_tools.MAX_CONTEXT:
+        raise ValueError(f"Expected context_lines 0..{gh_tools.MAX_CONTEXT}")
 
 
 def compact_patch(text: str, context_lines: int, *, is_baseline: bool = False) -> str:
@@ -110,7 +110,7 @@ def compact_patch(text: str, context_lines: int, *, is_baseline: bool = False) -
     return "\n".join(out)
 
 
-def page(items, offset, limit, maximum=100):
+def page(items, offset, limit, maximum=gh_tools.MAX_ITEMS):
     if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= maximum:
         raise ValueError(f"Expected offset >= 0 and limit 1..{maximum}")
     end = offset + limit
@@ -322,6 +322,9 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                 if key == "findings":
                     if format == "minimal" or row["severity"] == "INFO":
                         row.pop("snippet", None)
+                    if row["severity"] == "INFO" and row.get("line_kind"):
+                        # Structured hints replace the generic long-line text in compact output.
+                        row.pop("message", None)
                     signature = (row["category"], row.get("message"))
                     if signature in seen:
                         row.pop("message", None)
@@ -352,8 +355,8 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             raise ValueError("local_git must be true, false or auto")
         if type(include_overview) is not bool or format not in ("compact", "minimal", "full"):
             raise ValueError("Expected boolean include_overview and compact, minimal or full format")
-        if type(max_chars) is not int or not 512 <= max_chars <= 100000:
-            raise ValueError("Expected max_chars 512..100000")
+        if type(max_chars) is not int or not gh_tools.OVERVIEW_MIN <= max_chars <= gh_tools.OVERVIEW_MAX:
+            raise ValueError(f"Expected max_chars {gh_tools.OVERVIEW_MIN}..{gh_tools.OVERVIEW_MAX}")
 
     def _audit_raw(self, entry: core.ProjectEntry, local_git: bool | str = "auto") -> tuple[dict[str, Any], dict[str, str]]:
         patches: dict[str, str] = {}
@@ -376,7 +379,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                                    ("gh", "7z", "dpkg-deb", "osslsigncode", "codesign", "bwrap")},
                     minisign=bool(importlib.util.find_spec("cryptography")),
                     cli_only=["verify_local_bundle","gh_rebuild.py","gh_watch.py","add_waiver","import_review"], tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
-                    statuses=list(journal.STATES), max_diff_chars=24000)
+                    statuses=list(journal.STATES), max_diff_chars=gh_tools.MAX_CHARS)
 
     def save_review_notes(self, audit_id: str, verdict: str, findings: list[dict[str, str]],
                           limitations: list[str], tested_scenarios: list[str]) -> dict[str, Any]:
@@ -385,7 +388,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
 
     def get_review_notes(self, repo: str, audit_id: str = "", offset: int = 0, limit: int = 5) -> dict[str, Any]:
         """Read the local reviewer journal, newest first, including earlier decisions and issue transitions. Use get_review_issues for current states."""
-        page([], offset, limit, 20)
+        page([], offset, limit, gh_tools.page_limit("get_review_notes"))
         name = self._entry(repo).repo
         if audit_id and self._report(audit_id, summary=True)["repo"] != name:
             raise ValueError("Wrong project")
@@ -420,9 +423,9 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             if not isinstance(args, dict) or set(args) - {"path", "start_line", "end_line", "side", "offset", "limit"}:
                 raise ValueError("Invalid range")
             args = dict(args)
-            args.setdefault("limit", 24000 // len(ranges))
-            if type(args["limit"]) is not int or args["limit"] > 24000 // len(ranges):
-                raise ValueError("Each range must fit its share of 24000 characters")
+            args.setdefault("limit", gh_tools.MAX_CHARS // len(ranges))
+            if type(args["limit"]) is not int or args["limit"] > gh_tools.MAX_CHARS // len(ranges):
+                raise ValueError(f"Each range must fit its share of {gh_tools.MAX_CHARS} characters")
             if not isinstance(args.get("path"), str) or not {"start_line", "end_line"} <= args.keys():
                 raise ValueError("Expected path, start_line and end_line")
             requests.append(args)
@@ -443,7 +446,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         self._options(local_git, include_overview, format, max_chars)
         if type(only_actionable) is not bool:
             raise ValueError("Expected boolean only_actionable")
-        batch = page(core.load_projects(self.config), offset, limit, 20)
+        batch = page(core.load_projects(self.config), offset, limit, gh_tools.page_limit("check_updates"))
         items, ok_repos, pending = [], [], {}
         for entry in batch["items"]:
             report, patches = self._audit_raw(entry, local_git)
@@ -612,7 +615,8 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                               offset: int = 0, limit: int = 10, source_offset: int = 0,
                               source_offsets: dict[str, dict[str, int]] | None = None) -> dict[str, Any]:
         """Locate changed functions and possible callers within a file. Updates fetch pinned source from GitHub. Baselines use stored snapshots. Check per-side parse errors."""
-        page([], offset, limit, 50)
+        max_functions = gh_tools.page_limit("get_changed_functions")
+        page([], offset, limit, max_functions)
         if side not in ("base", "target", "both") or type(source_offset) is not int or source_offset < 0:
             raise ValueError("Expected base/target/both and nonnegative source_offset")
         report = self._report(audit_id)
@@ -650,7 +654,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         keys = [name for name in sorted(names) if (not symbol or symbol in (name, name.split(".")[-1]))
                 and (side == "both" or name in index.get(side, {}))]
         risks = [] if baseline else review.behavior(raw, path)
-        output = page(keys, offset, limit, 50)
+        output = page(keys, offset, limit, max_functions)
         if source_offsets is None:
             source_offsets = {}
         if source_offset and (source_offsets or len(output["items"]) != 1):
@@ -703,8 +707,8 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         """Read multiple stored patches or baseline snapshots offline. Inspect skipped_files and follow next_cursor with unchanged filters. Use get_file_content for missing source."""
         adaptive = limit is None
         if adaptive:
-            limit = 24000
-        page("", offset, limit, 24000)
+            limit = gh_tools.MAX_CHARS
+        page("", offset, limit, gh_tools.MAX_CHARS)
         if type(line_numbers) is not bool:
             raise ValueError("Expected boolean line_numbers")
         _validate_context(context_lines)
@@ -792,7 +796,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         content = "\n".join(f"{n}: {t}" for n, t in lines.items())
         return {"path": path, "side": side, "missing_lines": [n for n in range(start_line, end_line+1)
                                                               if n not in lines],
-                **page(content, offset, limit, 24000)}
+                **page(content, offset, limit, gh_tools.MAX_CHARS)}
 
     def search_files(self, audit_id: str, pattern: str, kinds: str = "all", paths: list[str] | None = None,
                      scope: str = "auto", context_lines: int = 1, case_sensitive: bool = False,
@@ -801,8 +805,8 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         """Find matches and nearby lines across saved evidence offline. Search covers only stored snapshots or patches. Use get_file_content for omitted code."""
         page([], offset, limit)
         _validate_context(context_lines)
-        if type(max_chars) is not int or not 1024 <= max_chars <= 24000:
-            raise ValueError("Expected max_chars 1024..24000")
+        if type(max_chars) is not int or not gh_tools.SEARCH_MIN <= max_chars <= gh_tools.MAX_CHARS:
+            raise ValueError(f"Expected max_chars {gh_tools.SEARCH_MIN}..{gh_tools.MAX_CHARS}")
         match = _matcher(pattern, regex, case_sensitive)
         report = self._report(audit_id)
         baseline = report["status"] == "UNAUDITED"
@@ -856,7 +860,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         is_baseline = summary["status"] == "UNAUDITED"
         compacted = compact_patch(self.db.load(audit_id, path=path), context_lines, is_baseline=is_baseline)
         return {"path": path, "baseline": is_baseline, "context_lines": context_lines,
-                **page(compacted, offset, limit, 24000)}
+                **page(compacted, offset, limit, gh_tools.MAX_CHARS)}
 
     def get_file_content(self, audit_id: str, path: str, side: str = "target",
                          offset: int = 0, limit: int = 8000) -> dict[str, Any]:
@@ -866,7 +870,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         if not sha or any(p in ("", ".", "..") for p in path.split("/")) or "\\" in path:
             raise ValueError("Expected repository-relative path and available base or target SHA")
         text = self.client.get_file_text(summary["repo"], path, sha)
-        return {"path": path, "sha": sha, **page(text, offset, limit, 24000)}
+        return {"path": path, "sha": sha, **page(text, offset, limit, gh_tools.MAX_CHARS)}
 
     def get_commits(self, audit_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
         """Read commits captured in one audit offline, including signature status and origin flags. Check coverage before drawing conclusions about the whole range."""

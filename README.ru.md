@@ -183,10 +183,11 @@ python3 gh_audit.py check --only-actionable --json --save-diff ./diffs
 ## Тесты
 
 ```bash
-python3 -m unittest discover -s . -v
-# Полный прогон с MCP-клиентом после установки SDK
-.venv/bin/python -m unittest discover -s . -v
+./run.sh test
+./run.sh test test_agent  # Только тесты агента
 ```
+
+Скрипт выбирает `.venv/bin/python`, если он доступен, иначе использует `python3`. Без установленного SDK тесты MCP пропускаются.
 
 ### Расширенная проверка
 

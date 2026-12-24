@@ -2,6 +2,12 @@
 
 Use the audited checkout and the same project configuration throughout. Run `./run.sh agent get_capabilities` to see CLI support. In an MCP session, call the tool there to see which management operations that server registered. Restart existing MCP processes to load changes.
 
+## Long documentation lines
+
+For documentation lines over 600 characters after trimming whitespace, new audits include `line_length` and `line_kind` on each `long-obfuscated-line` example. The compact overview shows these fields without copying the INFO snippet. Use `get_findings` for the stored preview or `get_diffs` with `kinds="doc"` for the patch.
+
+Inspect `code-like` and `encoded-data` first. They take precedence over `badge`, `markdown-table`, `markdown-link`, `html-markup`, `prose` and `unknown`, including when the file exceeds the five-example limit. These labels describe patterns on a single line. They do not establish safety or change severity.
+
 ## Inspect evidence
 
 Set `AUDIT_ID` to the ID returned by `audit_project` or `check_updates`. The examples use a changed file named `manager.py`.
