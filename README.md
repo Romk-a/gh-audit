@@ -136,6 +136,15 @@ Keep `projects.json`, SQLite history, exports and caches private. They may conta
 
 See [security reporting](https://github.com/Romk-a/gh-audit/blob/main/SECURITY.md) and [development instructions](https://github.com/Romk-a/gh-audit/blob/main/CONTRIBUTING.md).
 
+## Glama MCP directory
+
+[![gh-audit MCP server](https://glama.ai/mcp/servers/Romk-a/gh-audit/badges/score.svg)](https://glama.ai/mcp/servers/Romk-a/gh-audit)
+
+You can also view the [gh-audit listing on Glama](https://glama.ai/mcp/servers/Romk-a/gh-audit) before installing to:
+
+- browse the server's tools and check its quality score
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
+
 ## License
 
 [MIT](https://github.com/Romk-a/gh-audit/blob/main/LICENSE) © 2026 Romk-a
