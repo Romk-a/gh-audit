@@ -36,6 +36,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import gh_review
+
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "projects.json"
 DEFAULT_GIT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "gh-audit" / "repos"
@@ -146,9 +148,13 @@ class Finding:
     line_num: int | None
     message: str
     snippet: str = ""
+    side: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        row = dataclasses.asdict(self)
+        if self.side is None:
+            row.pop("side")
+        return row
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +383,10 @@ def cap_repeated_findings(findings: list[Finding], max_per_file_cat: int = 5) ->
     counts: dict[tuple[str, str], int] = {}
     overflow: dict[tuple[str, str], int] = {}
     for fd in findings:
+        if fd.side is not None:
+            # Keep every change coordinate for get_findings and function-level review.
+            kept.append(fd)
+            continue
         key = (fd.file, fd.category)
         cur = counts.get(key, 0) + 1
         counts[key] = cur
@@ -600,6 +610,45 @@ def analyze_baseline_files(
     return cap_repeated_findings(findings), list(seen_urls.keys()), list(seen_ips.keys()), list(seen_doc_urls.keys())
 
 
+_GIT_SIGNATURE_REASONS = {
+    "G": "valid", "U": "unknown_trust", "N": "unsigned", "B": "invalid",
+    "E": "verification_error", "X": "expired_signature", "Y": "expired_key", "R": "revoked_key",
+}
+_INVALID_SIGNATURES = {"invalid", "malformed_signature", "expired_key", "expired_signature",
+                       "revoked_key", "not_signing_key", "bad_email"}
+_UNVERIFIED_SIGNATURES = {"unknown_key", "unverified_email", "no_user", "unknown_signature_type",
+                          "gpgverify_error", "gpgverify_unavailable", "unknown_trust", "verification_error"}
+
+
+def _origin(cm, trusted):
+    meta = cm.get("commit") or {}
+    login = (cm.get("author") or {}).get("login")
+    local = cm.get("_local_identity", False)
+    declared = meta.get("author") or {}
+    match = NOREPLY_LOGIN_RE.match(declared.get("email") or "")
+    verification = meta.get("verification") or {}
+    reason = verification.get("reason")
+    flags = []
+    if not login or local:
+        flags.append("unlinked-identity")
+    elif match and match[1].lower() != login.lower():
+        flags.append("login-mismatch")
+    if trusted and _is_commit_trusted(cm, trusted) and (local or not login or login.lower() not in trusted):
+        flags.append("metadata-only-trust")
+    if verification.get("verified") is True and reason in (None, "valid"):
+        state = "verified"
+    elif reason == "unsigned":
+        state = "unsigned"
+    elif reason in _INVALID_SIGNATURES:
+        state = "invalid"
+        flags.append("signature-" + reason)
+    else:
+        state = "unverified"
+        flags.append("signature-" + (reason if reason in _UNVERIFIED_SIGNATURES else "unknown"))
+    return {"identity_source": "git" if local or not login else "github",
+            "signature_status": state, "verification_reason": reason, "origin_flags": flags}
+
+
 def _is_commit_trusted(cm: dict[str, Any], trusted_low: set[str]) -> bool | None:
     """Return True/False against trusted_authors, or None if no trusted_authors list is configured."""
     if not trusted_low:
@@ -646,8 +695,11 @@ def analyze_compare_payload(
         candidates = {x.lower() for x in (author_login, noreply_login, git_author, git_email) if x}
         if trusted and not (candidates & trusted):
             new_authors.add(identity)
-        verification = commit_meta.get("verification") or {}
-        if verification and not verification.get("verified", False):
+        origin = _origin(c, trusted)
+        for flag in origin["origin_flags"]:
+            findings.append(Finding("INFO" if flag == "unlinked-identity" else "MEDIUM",
+                                    flag, "<commits>", None, f"{c.get('sha', '')[:12]} {identity}: {flag}"))
+        if origin["signature_status"] == "unsigned":
             unsigned_count += 1
 
     if new_authors:
@@ -660,14 +712,14 @@ def analyze_compare_payload(
                 message=f"Commits from author(s) outside trusted_authors: {', '.join(sorted(new_authors))}",
             )
         )
-    if commits and unsigned_count == len(commits) and len(commits) > 0:
+    if unsigned_count:
         findings.append(
             Finding(
                 severity="INFO",
                 category="unsigned-commits",
                 file="<commits>",
                 line_num=None,
-                message=f"All {unsigned_count} commit(s) in range are GPG/SSH unsigned",
+                message=f"{unsigned_count} of {len(commits)} observed commit(s) are unsigned",
             )
         )
 
@@ -680,6 +732,11 @@ def analyze_compare_payload(
         if not patch:
             continue
         _scan_code_lines(filename, iter_added_lines(patch), findings, seen_urls, seen_ips, seen_doc_urls)
+        if classify_file_kind(filename) in ("build", "code"):
+            for severity, category, number, change in gh_review.behavior(patch, filename):
+                side = "base" if change == "removed" else "target"
+                findings.append(Finding(severity, category, filename, number,
+                                        f"Review {change} line ({side}): {category}", side=side))
 
     return cap_repeated_findings(findings), list(seen_urls.keys()), list(seen_ips.keys()), list(seen_doc_urls.keys())
 
@@ -1077,10 +1134,12 @@ class LocalGitCache:
                 {
                     "sha": sha,
                     "author": {"login": gh_login or author_name},
+                    "_local_identity": True,
                     "commit": {
                         "message": subject,
                         "author": {"name": author_name, "email": author_email},
-                        "verification": {"verified": sig_flag in ("G", "U")},
+                        "verification": {"verified": sig_flag == "G",
+                                         "reason": _GIT_SIGNATURE_REASONS.get(sig_flag, "unknown")},
                     },
                 }
             )
@@ -1089,6 +1148,7 @@ class LocalGitCache:
         ns_out = self._run_git(["-C", str(rdir), "diff", "--name-status", "-M", "-z", base_sha, head_sha])
         num_out = self._run_git(["-C", str(rdir), "diff", "--numstat", "-M", "-z", base_sha, head_sha])
 
+        previous = {}
         status_map: dict[str, str] = {}
         code_to_status = {"A": "added", "M": "modified", "D": "removed", "R": "renamed", "C": "copied"}
         ns_toks = ns_out.split("\0")
@@ -1098,7 +1158,10 @@ class LocalGitCache:
             idx += 1
             st = code_to_status.get(code[0], "modified")
             if code[0] in ("R", "C"):
-                fname = ns_toks[idx + 1] if idx + 1 < len(ns_toks) else ""
+                if idx + 1 >= len(ns_toks):
+                    break
+                fname = ns_toks[idx + 1]
+                previous[fname] = ns_toks[idx]
                 idx += 2
             else:
                 fname = ns_toks[idx] if idx < len(ns_toks) else ""
@@ -1135,6 +1198,7 @@ class LocalGitCache:
                 {
                     "filename": fname,
                     "status": status_map.get(fname, "modified"),
+                    **({"previous_filename": previous[fname]} if fname in previous else {}),
                     "additions": adds,
                     "deletions": dels,
                     "patch": patches_by_file.get(fname),
@@ -2186,6 +2250,7 @@ def audit_project(
                         or "unknown",
                         "verified": bool((cm.get("commit", {}).get("verification") or {}).get("verified", False)),
                         "trusted": _is_commit_trusted(cm, trusted_low),
+                        **_origin(cm, trusted_low),
                         "message": cm.get("commit", {}).get("message", "").partition("\n")[0],
                     }
                     for cm in recent
@@ -2326,7 +2391,7 @@ def audit_project(
                     result["findings"].append(Finding("INFO", "git-fallback", "<compare>", None,
                                                        "Git fallback failed, using partial API diff").to_dict())
 
-        # When using local-git, enrich commit author logins via GitHub API if git names don't match trusted_authors
+        # When using local-git, enrich commit author logins via GitHub API when only Git metadata is available
         if result["diff_source"].startswith("local-git") and entry.trusted_authors and compare_data.get("commits"):
             trusted_low = {a.lower() for a in entry.trusted_authors}
             needs_enrichment = False
@@ -2334,7 +2399,7 @@ def audit_project(
                 login = (cm.get("author") or {}).get("login") or ""
                 c_auth = (cm.get("commit", {}).get("author") or {})
                 cands = {x.lower() for x in (login, c_auth.get("name"), c_auth.get("email")) if x}
-                if not (cands & trusted_low):
+                if cm.get("_local_identity") or not (cands & trusted_low):
                     needs_enrichment = True
                     break
             if needs_enrichment:
@@ -2350,6 +2415,7 @@ def audit_project(
                     for cm in compare_data["commits"]:
                         if cm["sha"] in login_by_sha:
                             cm["author"] = {"login": login_by_sha[cm["sha"]]}
+                            cm.pop("_local_identity", None)
                 except GitHubError:
                     pass
 
@@ -2361,6 +2427,7 @@ def audit_project(
                 or "unknown",
                 "verified": bool((c.get("commit", {}).get("verification") or {}).get("verified", False)),
                 "trusted": _is_commit_trusted(c, trusted_low),
+                **_origin(c, trusted_low),
                 "message": c.get("commit", {}).get("message", "").partition("\n")[0],
             }
             for c in compare_data.get("commits", [])
@@ -2419,6 +2486,7 @@ def audit_project(
             {
                 "filename": f["filename"],
                 "status": f.get("status"),
+                **({"previous_filename": f["previous_filename"]} if f.get("previous_filename") else {}),
                 "additions": f.get("additions", 0),
                 "deletions": f.get("deletions", 0),
             }
@@ -2497,7 +2565,8 @@ def print_result(res: dict[str, Any], c: Color, full_diff: bool = False, config:
     if commits:
         print(f"  {c.bold('Commits:')}")
         for cm in commits[:15]:
-            sig = c.green("signed") if cm["verified"] else c.dim("unsigned")
+            state = cm.get("signature_status", "verified" if cm["verified"] else "unverified")
+            sig = c.green(state) if state == "verified" else c.dim(state)
             print(f"    {cm['sha'][:8]} [{cm['author']}] ({sig}) {cm['message']}")
         if len(commits) > 15:
             print(f"    ... +{len(commits) - 15} more commit(s)")

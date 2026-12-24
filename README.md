@@ -93,10 +93,15 @@ The optional [agent skill](skills/gh-audit/SKILL.md) describes how to review evi
 | --- | --- |
 | Find updates | `list_projects`, `check_updates`, `audit_project` |
 | Reopen a review | `get_audit_history`, `get_review_summary`, `get_findings`, `get_changed_files` |
+| Discover enabled tools and parsers | `get_capabilities` |
+| Review behavior and tests | `get_behavior_summary`, `get_changed_functions`, `get_test_changes`, `get_file_ranges` |
+| Keep a local review journal | `save_review_notes`, `get_review_notes`, `get_review_issues` |
 | Inspect code | `get_diffs`, `get_file_diff`, `search_files`, `get_file_lines`, `get_file_content` |
 | Check authors and assets | `get_commits`, `get_contributors`, `get_assets`, `compare_releases`, `verify_release` |
 
 Keep the same `audit_id` throughout a review. Use `format="compact"` for routine work or `"minimal"` for high-severity triage. Check `overview.truncated` before drawing conclusions. Search covers saved snapshot text or stored patches. For missing lines, `get_file_content` requests the file at the pinned SHA from GitHub.
+
+Omit `limit` on `get_diffs` for adaptive pages up to 24,000 characters. With `line_numbers=true` each source line starts with base:target. Keep filters and numbering unchanged when following cursors. Use `get_file_ranges` for up to 12 ranges. The [review guide](docs/review.md) covers function filters, parser setup, test references, and the issue lifecycle.
 
 By default, the server can write review history and Git caches but cannot edit project configuration. Two independent flags enable additional tools.
 

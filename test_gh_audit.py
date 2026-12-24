@@ -43,7 +43,7 @@ class AnalyzerTests(unittest.TestCase):
                     "commit": {
                         "message": "chore: harmless tweak",
                         "author": {"name": "evil"},
-                        "verification": {"verified": False},
+                        "verification": {"verified": False, "reason": "unsigned"},
                     },
                 }
             ],

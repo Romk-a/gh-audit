@@ -297,6 +297,19 @@ class AgentTests(unittest.TestCase):
                 batch = await session.call_tool("get_diffs", {"audit_id": self.key, "context_lines": 1})
                 self.assertFalse(batch.isError, batch.content)
                 self.assertIn("print(123)", batch.structuredContent["items"])
+                caps = await session.call_tool("get_capabilities", {})
+                self.assertEqual(set(caps.structuredContent["tools"]), names)
+                self.assertEqual(caps.structuredContent["transport"], "mcp")
+                for name in ("get_test_changes", "get_behavior_summary"):
+                    result = await session.call_tool(name, {"audit_id": self.key})
+                    self.assertFalse(result.isError, result.content)
+                saved = await session.call_tool("save_review_notes", {
+                    "audit_id": self.key, "verdict": "hold", "tested_scenarios": [], "limitations": ["static"],
+                    "findings": [{"title": "review", "severity": "MEDIUM"}]})
+                self.assertFalse(saved.isError, saved.content)
+                for name in ("get_review_issues", "get_review_notes"):
+                    read = await session.call_tool(name, {"repo": self.entry.repo})
+                    self.assertEqual(read.structuredContent["total"], 1)
                 err = await session.call_tool("audit_project", {"repo": "untracked/repo"})
                 self.assertTrue(err.isError)
         asyncio.run(asyncio.wait_for(run(), timeout=20))
