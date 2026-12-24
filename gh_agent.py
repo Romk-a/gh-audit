@@ -1007,7 +1007,10 @@ def server(agent, *, management=False, approval=False):
         "for the whole batch. Describe what helped and any observed gaps or manual work. "
         "Distinguish tool issues from environmental failures. Suggest up to two prioritized, "
         "testable improvements supported by this run, or say none were identified. "
-        "Keep this feedback in the user response, separate from project findings."
+        "Keep this feedback in the user response, separate from project findings. "
+        "Only if the user explicitly asks to share feedback, format a redacted summary (no private repo names, "
+        "local paths, patches or secrets) and link https://github.com/Romk-a/gh-audit/issues/new?template=tool_feedback.yml; "
+        "never file issues automatically."
     ))
     agent.transport = "mcp"
     agent.tools = TOOLS + (("add_project", "set_track", "remove_project") if management else ()) + (

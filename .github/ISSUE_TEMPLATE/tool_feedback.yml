@@ -1,0 +1,63 @@
+name: Audit quality feedback
+description: Share optional, redacted feedback from a gh-audit run (no private repos, patches, or secrets)
+title: "[feedback] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share what helped, what got in the way, or up to two improvements spotted during a `gh-audit` review.
+        Do **not** include private repository names, local paths, patch excerpts, tokens, or internal URLs.
+  - type: input
+    id: version
+    attributes:
+      label: gh-audit version
+      placeholder: "e.g. 1.0.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: How you ran it
+      options:
+        - MCP server (stdio)
+        - CLI (gh-audit-mcp / gh_audit.py)
+        - GitHub Action
+        - Skill (skills.sh / SKILL.md)
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Issue category
+      options:
+        - Tool limitation / false positive
+        - Missing signal or workflow gap
+        - Documentation / UX friction
+        - Environmental failure (proxy, auth, missing verifier)
+    validations:
+      required: true
+  - type: textarea
+    id: helped
+    attributes:
+      label: What helped
+      placeholder: Short summary of what worked well during the audit.
+  - type: textarea
+    id: gap
+    attributes:
+      label: Observed gap or manual work
+      placeholder: What required extra manual steps, produced noise, or was missing?
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested improvement (up to 2)
+      placeholder: Concrete, testable improvement.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed private repository names, local paths, source code/patches, and secrets.
+          required: true
