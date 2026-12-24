@@ -12,11 +12,21 @@ Find [io.github.Romk-a/gh-audit in the MCP Registry](https://registry.modelconte
 }
 ```
 
-The executable is `gh-audit-mcp`, the argument is `mcp`, and the transport is stdio. Clients supporting MCPB 0.4 and the uv runtime can also load the [release bundle](https://github.com/Romk-a/gh-audit/releases/download/v1.0.1/gh-audit.mcpb). It resolves Python dependencies on first use.
+The executable is `gh-audit-mcp`, the argument is `mcp`, and the transport is stdio. Clients supporting MCPB 0.4 and the uv runtime can also load the [release bundle](https://github.com/Romk-a/gh-audit/releases/download/v1.1.0/gh-audit.mcpb). It resolves Python dependencies on first use.
 
 Use the same GH_AUDIT_CONFIG for the client and CLI. In a GUI, use the absolute executable path returned by `command -v gh-audit-mcp` if PATH differs. Keep access to project management and approval disabled unless explicitly needed.
 
 After restarting the client, ask it to call get_capabilities, then list_projects. Expect API version 3. For one review call audit_project with include_overview enabled and retain its audit_id when fetching diffs.
+
+## Choose the tool profile
+
+With version 1.1.0 or later, start a focused review session with `gh-audit-mcp mcp --profile compact`. For clients that run the installed command, set the argument list to `["mcp", "--profile", "compact"]`. For uvx, use `["gh-audit-mcp", "mcp", "--profile", "compact"]`. If an MCPB client supports extra arguments, append `--profile compact` after `server.py`. Restart the client and confirm `get_capabilities.tool_profile` and `tools`.
+
+The compact profile exposes 15 tools for checking projects, reading evidence and verifying release bundles.
+
+<!-- compact-tools -->
+
+Use the default `--profile full` for all 46 tools, including review notes, dependency analysis, exports and comparisons. Management and approval each require their own flag in both profiles. Compact is a tool selection setting. It does not prevent network access, caching or saving audits. Trust criteria and the format of a review overview are independent settings.
 
 ## Choose the next tool
 

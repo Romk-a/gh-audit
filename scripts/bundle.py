@@ -22,7 +22,7 @@ def build(out):
     out.mkdir(exist_ok=True, parents=True)
     target = out/"gh-audit.mcpb"
     files = {"manifest.json":json.dumps(manifest, indent=2).encode(),
-             "server.py":b'from gh_launch import main\nraise SystemExit(main(["mcp"]))\n'}
+             "server.py":b'import sys\nfrom gh_launch import main\nraise SystemExit(main(["mcp", *sys.argv[1:]]))\n'}
     for module in config["tool"]["setuptools"]["py-modules"]:
         files[module+".py"] = (ROOT/(module+".py")).read_bytes()
     for name in ("pyproject.toml", "README.md", "LICENSE"):

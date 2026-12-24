@@ -14,6 +14,8 @@ uvx gh-audit-mcp demo
 
 Первый запуск скачивает пакет и зависимости. Для постоянной установки используйте `pipx install gh-audit-mcp`. Для подключения к Codex выполните `codex mcp add gh-audit -- uvx gh-audit-mcp mcp`. В [официальном реестре MCP](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest) сервер указан как `io.github.Romk-a/gh-audit`. Для CI доступен [GitHub Action](https://github.com/marketplace/actions/gh-audit-release-review).
 
+С версии 1.1.0 команда `uvx gh-audit-mcp mcp --profile compact` открывает 15 инструментов для основной проверки. По умолчанию профиль `full` сохраняет 46 инструментов. Для ведения журнала, проверки зависимостей и экспорта используйте `full`. Поле `tool_profile` в `get_capabilities` показывает активный профиль. В обоих режимах управление и подтверждение версий включаются отдельно.
+
 Запустите `python3 gh_audit.py demo` из каталога проекта. Демо без сети проверит два синтетических примера. Для разовой проверки через GitHub используйте `python3 gh_audit.py check pallets/click --api-only`.
 
 ![Удаление проверки подписи и смена хеша архива](docs/demo.gif)

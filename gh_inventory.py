@@ -173,14 +173,14 @@ class Inventory:
 
     def get_source_tree(self, audit_id: str, offset: int = 0, limit: int = 50,
                         remaining: bool = False) -> dict[str, Any]:
-        """Risk-ranked audited files. Size refers to saved snapshot or diff. Null means missing."""
+        """Track per-file review progress offline. List risk-ranked files, reviewer marks and stored sizes. A null size means evidence is unavailable."""
         report = self._report(audit_id)
         rows = self._tree(audit_id, report)
         return page([r for r in rows if not remaining or not r["review"]], offset, limit)
 
     def get_source_files(self, audit_id: str, paths: list[str], offset: int = 0,
                          side: str = "stored") -> dict[str, Any]:
-        """Batch up to 12 saved snapshots/diffs or fetch full base/target sources. Per-file character offsets."""
+        """Read up to 12 files by path with separate result pages. Defaults to stored patches or snapshots. Selecting base or target fetches pinned source online."""
         if not isinstance(paths, list) or not 1 <= len(paths) <= 12 or not all(isinstance(p, str) for p in paths):
             raise ValueError("Expected 1..12 file paths")
         report = self._report(audit_id)
@@ -198,7 +198,7 @@ class Inventory:
 
     def record_source_review(self, audit_id: str, paths: list[str], note: str,
                              reviewed: bool = True) -> dict[str, Any]:
-        """Explicit reviewer declaration for saved files or diffs. Never inferred from reads. False clears."""
+        """Record or clear local reviewer marks for explicitly inspected files. Reading files alone never marks them reviewed. Returns updated coverage."""
         report = self._report(audit_id)
         if (not isinstance(paths, list) or not 1 <= len(paths) <= 100 or type(reviewed) is not bool
                 or not isinstance(note, str) or not note.strip() or len(note) > 512):
@@ -212,7 +212,7 @@ class Inventory:
         return self.get_review_coverage(audit_id)
 
     def get_review_coverage(self, audit_id: str) -> dict[str, Any]:
-        """Separate scanner, explicitly reviewed snapshots/diffs, release digest and dependency coverage."""
+        """Read scanner, manual review, dependency and binary coverage offline. Use get_source_tree with remaining=true to locate pending files."""
         report = self._report(audit_id)
         rows = self._tree(audit_id, report)
         bundle = self._checks(audit_id, "bundle").get("latest", {})
@@ -225,7 +225,7 @@ class Inventory:
             dependency_coverage=deps.get("coverage"))
 
     def get_project_overview(self, audit_id: str) -> dict[str, Any]:
-        """Summarize audited tree, entry point candidates, dependency manifests and architecture by path."""
+        """Infer project layout, possible entry points and dependency manifests from the audit’s saved path list. Use get_source_tree for individual review status."""
         report = self._report(audit_id)
         paths = [f["filename"] for f in report["files_summary"]]
         return dict(repo=report["repo"], sha=report["latest_sha"], status=report["status"],
@@ -253,11 +253,11 @@ class Inventory:
         return result
 
     def get_network_inventory(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """URL and request hints, not proven traffic. Added/removed domains are relative to changed lines only."""
+        """Find URL, domain and request hints in stored text offline. Domain changes cover changed lines only. No network activity is observed."""
         return self._inventory(audit_id, "network", offset, limit)
 
     def get_security_overview(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """Lexical sensitive operations with locations. Group original scanner signals without hiding instances."""
+        """Locate sensitive operations and related scanner signals in saved source or patches. Treat lexical matches as leads requiring code review."""
         result = self._inventory(audit_id, "security", offset, limit)
         hits = self._report(audit_id)["findings"]
         result["groups"] = [dict(severity=s, category=c, count=n) for (s,c),n in
@@ -265,11 +265,11 @@ class Inventory:
         return result
 
     def get_supply_chain_summary(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """Build actions, permissions, secrets, downloads, integrity and signing indicators."""
+        """Inspect stored CI actions, permission settings, secret references, download and signing patterns offline. Use audit_dependencies for package versions."""
         return self._inventory(audit_id, "supply", offset, limit)
 
     def sync_review_issues(self, repo: str, offset: int = 0, limit: int = 10) -> dict[str, Any]:
-        """Read linked GitHub issues. Closure triggers recheck, never local resolution or a GitHub write."""
+        """Fetch linked GitHub issue states and cache them locally. Closed issues trigger review without resolving local findings or writing to GitHub."""
         repo = self._entry(repo).repo
         import gh_journal
         with closing(self.db.connect()) as db:
@@ -291,7 +291,7 @@ class Inventory:
 
     def audit_dependencies(self, audit_id: str, query_osv: bool = False, offset: int = 0,
                            limit: int = 50, refresh: bool = False) -> dict[str, Any]:
-        """Inventory pinned dependencies. Explicit query_osv sends package names and versions to OSV."""
+        """Inventory dependencies at the pinned revision and cache results locally. May fetch GitHub files. Only query_osv=true sends package names and versions to OSV."""
         page([], offset, limit)
         if type(query_osv) is not bool or type(refresh) is not bool:
             raise ValueError("Expected boolean query_osv and refresh")
@@ -306,7 +306,7 @@ class Inventory:
     def verify_release_bundle(self, audit_id: str, verify_hashes: bool = True, verify_signatures: bool = True,
                               verify_attestations: bool = True, compare_embedded_binaries: bool = True,
                               inspect_installers: bool = True) -> dict[str, Any]:
-        """Recheck pinned release, verify SHA-256, signatures, provenance and inspect packages without running them."""
+        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. May invoke local verifiers. No installer is executed."""
         if verify_hashes is not True:
             raise ValueError("Digest checks cannot be disabled")
         report = self._report(audit_id)
@@ -322,7 +322,7 @@ class Inventory:
         return data
 
     def get_audit_report(self, audit_id: str) -> dict[str, Any]:
-        """Consolidated offline report. Latest explicit review decision is independent of approval."""
+        """Consolidate saved coverage, findings, trust criteria, unresolved issues and release evidence offline. Reports pending checks without running them. Use get_review_summary for triage."""
         summary = self._report(audit_id, summary=True)
         notes = self.get_review_notes(summary["repo"], audit_id, limit=1)["items"]
         deps = self._checks(audit_id, "deps").get("latest", {})

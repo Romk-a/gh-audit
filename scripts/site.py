@@ -14,6 +14,7 @@ import markdown
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import gh_agent
+import gh_tools
 
 OUT = ROOT / "_site"
 DOCS = ROOT / "docs"
@@ -85,14 +86,21 @@ The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-aud
     for slug,(name,url,method) in CLIENTS.items():
         pages["integrations/"+slug] = client_doc(slug, name, url, method)
         pages["mcp"] += f"\n- [{name}](../integrations/{slug}/)"
+    pages["mcp"] = pages["mcp"].replace("<!-- compact-tools -->",
+                                        ", ".join(f"`{name}`" for name in gh_tools.COMPACT))
     tools = {}
     api = "# MCP and JSON tool reference\n\nGenerated from the default tools. Management and approval are opt-in. [Machine-readable index](../tools.json).\n"
     for name in sorted(gh_agent.TOOLS):
         fn = getattr(gh_agent.Agent, name)
         sig = inspect.signature(fn)
         usage = name + str(sig.replace(parameters=list(sig.parameters.values())[1:]))
-        tools[name] = dict(usage=usage, description=inspect.getdoc(fn))
-        api += f"\n## {name}\n\n{inspect.getdoc(fn)}\n\n```text\n{usage}\n```\n"
+        parameters = gh_tools.describe(name, list(sig.parameters)[1:])
+        compact = name in gh_tools.COMPACT
+        tools[name] = dict(usage=usage, description=inspect.getdoc(fn), parameters=parameters, compact=compact)
+        profiles = "Full and compact" if compact else "Full only"
+        api += f"\n## {name}\n\n**{profiles}** · {inspect.getdoc(fn)}\n\n```text\n{usage}\n```\n\n"
+        for key, text in parameters.items():
+            api += f"- `{key}` — {text}\n"
     pages["api"] = api
     (OUT/"tools.json").write_text(json.dumps(tools, ensure_ascii=False, indent=2))
     index = "# gh-audit\n\n> Local GitHub release review CLI and MCP server.\n\n## Documentation\n\n"

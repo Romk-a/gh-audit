@@ -3763,6 +3763,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("tool", nargs="?", default="help", help="Tool name or help")
     p_agent.add_argument("arguments", nargs="?", default="{}", help="JSON object of arguments")
     p_mcp = sub.add_parser("mcp", help="Serve the agent tools over MCP stdio")
+    p_mcp.add_argument("--profile", choices=("full", "compact"), default="full",
+                       help="Expose all review tools (full) or a focused subset (compact)")
     p_mcp.add_argument("--allow-management", action="store_true", help="Enable project management")
     p_mcp.add_argument("--allow-approve", action="store_true", help="Enable interactive approval and trust tools")
 

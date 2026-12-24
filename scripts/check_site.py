@@ -27,7 +27,10 @@ paths = list(root.rglob("index.html"))
 assert len(paths) == len(ElementTree.parse(root/"sitemap.xml").getroot()) >= 17
 for path in paths:
     Links().feed(path.read_text())
-assert "get_capabilities" in json.loads((root/"tools.json").read_text())
+tools = json.loads((root/"tools.json").read_text())
+assert len(tools) == 46 and sum(tool["compact"] for tool in tools.values()) == 15
+assert tools["get_capabilities"]["compact"]
+assert "cursor" in tools["get_diffs"]["parameters"]
 for path in root.rglob("*"):
     if path.is_file():
         assert path.name in {"index.html", "tools.json", "example.json", "demo.png", "demo.gif", "site.css",

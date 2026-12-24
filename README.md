@@ -102,6 +102,10 @@ codex mcp add gh-audit -- uvx gh-audit-mcp mcp
 
 Ask the client to call `list_projects`, then `audit_project` for the tracked repository. [Choose a tool by task](https://romk-a.github.io/gh-audit/mcp/) or add the optional review instructions with `npx skills add Romk-a/gh-audit --skill gh-audit`.
 
+### Focused MCP sessions
+
+Version 1.1.0 adds `gh-audit-mcp mcp --profile compact` for 15 core tools. For uvx, use `uvx gh-audit-mcp mcp --profile compact`. The default full profile keeps all 46 tools. Call `get_capabilities` to see the current list. [Compare profiles and parameters](https://romk-a.github.io/gh-audit/api/).
+
 ### From a source checkout
 
 Use the same review workflow from a coding agent. Install the optional dependencies with Python 3.11+ for MCP and time-limited regex search.

@@ -319,3 +319,65 @@ class AgentTests(unittest.TestCase):
                 err = await session.call_tool("audit_project", {"repo": "untracked/repo"})
                 self.assertTrue(err.isError)
         asyncio.run(asyncio.wait_for(run(), timeout=20))
+
+    def test_tool_discovery_help(self):
+        help_data = json.loads(subprocess.check_output([sys.executable, CLI, "-c", self.cfg, "agent", "help"]))
+        self.assertEqual(set(help_data), set(gh_agent.TOOLS))
+        self.assertEqual(sum(row["compact"] for row in help_data.values()), 15)
+        self.assertIn("character", help_data["get_file_diff"]["parameters"]["offset"])
+        self.assertIn("item", help_data["get_findings"]["parameters"]["offset"])
+        self.assertIn("OSV", help_data["audit_dependencies"]["parameters"]["query_osv"])
+        bad = subprocess.run([sys.executable, CLI, "mcp", "--profile", "unknown"], capture_output=True)
+        self.assertEqual(bad.returncode, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "optional MCP SDK")
+    def test_compact_stdio(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async def run():
+            params = StdioServerParameters(command=sys.executable,
+                                           args=[str(CLI), "-c", str(self.cfg), "mcp", "--profile", "compact"])
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                tools = {t.name: t for t in (await session.list_tools()).tools}
+                self.assertEqual(len(tools), 15)
+                caps = (await session.call_tool("get_capabilities", {})).structuredContent
+                self.assertEqual(caps["tool_profile"], "compact")
+                self.assertEqual(set(caps["tools"]), set(tools))
+                self.assertTrue({"audit_project", "get_assets", "verify_release_bundle"} <= tools.keys())
+                self.assertFalse({"approve_project", "add_project", "save_review_notes"} & tools.keys())
+                patch = await session.call_tool("get_diffs", {"audit_id": self.key, "paths": ["a.py"]})
+                self.assertIn("print(123)", patch.structuredContent["items"])
+                hidden = await session.call_tool("save_review_notes", {
+                    "audit_id": self.key, "verdict": "hold", "tested_scenarios": [], "limitations": [], "findings": []})
+                self.assertTrue(hidden.isError)
+                self.assertEqual(self.agent.get_review_notes(self.entry.repo)["total"], 0)
+                self.assertIn("next_cursor", tools["get_diffs"].inputSchema["properties"]["cursor"]["description"])
+
+        asyncio.run(asyncio.wait_for(run(), timeout=20))
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "optional MCP SDK")
+    def test_schema_metadata_and_profile_isolation(self):
+        from mcp.shared.memory import create_connected_server_and_client_session as connect
+
+        async def run():
+            full = gh_agent.server(self.agent, approval=True, management=True)
+            small = gh_agent.server(self.agent, profile="compact", management=True)
+            for server, profile, expected in [(full, "full", 51), (small, "compact", 18)]:
+                async with connect(server) as session:
+                    tools = (await session.list_tools()).tools
+                    self.assertEqual(len(tools), expected)
+                    names = {t.name for t in tools}
+                    self.assertIn("add_project", names)
+                    self.assertEqual("approve_project" in names, server is full)
+                    caps = (await session.call_tool("get_capabilities", {})).structuredContent
+                    self.assertEqual(caps["tool_profile"], profile)
+                    self.assertEqual(set(caps["tools"]), names)
+                    for tool in tools:
+                        self.assertTrue(tool.description)
+                        for key, schema in tool.inputSchema["properties"].items():
+                            self.assertTrue(schema.get("description"), (tool.name, key))
+            self.assertEqual(self.agent.get_capabilities()["transport"], "cli")
+            self.assertEqual(self.agent.get_capabilities()["tool_profile"], "full")
+        asyncio.run(asyncio.wait_for(run(), timeout=20))
