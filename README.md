@@ -121,3 +121,7 @@ See [security reporting](SECURITY.md) and [development instructions](CONTRIBUTIN
 ## License
 
 [MIT](LICENSE) © 2026 Romk-a
+
+### Audit inventories and release checks
+
+Run `./run.sh agent get_capabilities` to check for API version 2. Start with `get_project_overview`, page through `get_source_tree` and `get_source_files`, then explicitly record completed reviews with `record_source_review`. Use `get_review_coverage` and `get_audit_report` for progress and evidence. The shared CLI and MCP tools include network, sensitive operation and supply chain inventories, linked issue status, dependency checks and bundle verification. OSV queries require explicit opt-in and disclose package names and versions. Install optional dependencies from `requirements-audit.txt`. Local package directories and isolated rebuild commands are CLI-only. See the [Russian operations guide](docs/inventory.md) for examples and limitations.

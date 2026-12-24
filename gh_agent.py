@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -21,6 +22,7 @@ from typing import Any
 import gh_audit as core
 import gh_review as review
 import gh_journal as journal
+import gh_inventory
 from gh_review import FULL_HUNK_RE, lines as _lines
 from gh_analysis import ARCHIVES, MAX_ARCHIVE, compare_archives, contributors
 
@@ -29,7 +31,7 @@ TOOLS = ("get_capabilities", "get_review_notes", "save_review_notes", "get_revie
          "list_projects", "check_updates", "audit_project", "get_review_summary",
          "get_audit_history", "get_findings", "get_changed_files", "get_diffs",
          "get_file_diff", "get_file_content", "search_files", "get_file_lines", "get_commits", "get_contributors",
-         "get_assets", "verify_release", "compare_releases")
+         "get_assets", "verify_release", "compare_releases") + gh_inventory.TOOLS
 VALID_FILE_KINDS = ("build", "code", "lockfile", "test", "doc")
 
 
@@ -183,7 +185,7 @@ class History:
         finally:
             os.close(fd)
         db = sqlite3.connect(self.path, timeout=10)
-        db.executescript(journal.SCHEMA + """
+        db.executescript(journal.SCHEMA + gh_inventory.SCHEMA + """
             CREATE TABLE IF NOT EXISTS audits (
                 id TEXT PRIMARY KEY, repo TEXT NOT NULL, summary BLOB NOT NULL, report BLOB NOT NULL
             );
@@ -240,7 +242,7 @@ class History:
                     "next_offset": offset + limit if offset + limit < count else None}
 
 
-class Agent:
+class Agent(gh_inventory.Inventory):
     def __init__(self, config: Path, client: core.GitHubClient, cache=None):
         self.tools = TOOLS
         self.transport = "cli"
@@ -364,12 +366,16 @@ class Agent:
         import importlib.util
         grammars = [suffix for suffix, (lang, _) in review.GRAMMARS.items()
                     if importlib.util.find_spec("tree_sitter") and importlib.util.find_spec("tree_sitter_" + lang)]
-        return dict(transport=self.transport, tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
+        return dict(api_version=2, transport=self.transport,
+                    release_tools={k:bool(shutil.which(k)) for k in
+                                   ("gh", "7z", "dpkg-deb", "osslsigncode", "codesign", "bwrap")},
+                    minisign=bool(importlib.util.find_spec("cryptography")),
+                    cli_only=["verify_local_bundle","gh_rebuild.py"], tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
                     statuses=list(journal.STATES), max_diff_chars=24000)
 
     def save_review_notes(self, audit_id: str, verdict: str, findings: list[dict[str, str]],
                           limitations: list[str], tested_scenarios: list[str]) -> dict[str, Any]:
-        """Append local notes. New finding: title, severity, optional file/symbol/status/evidence. Update: issue_id, status, resolution for closure. Never approves."""
+        """Append local notes. New finding: title, severity, optional file/symbol/status/evidence/github_issue (number string). Update: issue_id, status, resolution for closure. Never approves."""
         return journal.save(self.db, self._report(audit_id, summary=True), verdict, findings, limitations, tested_scenarios)
 
     def get_review_notes(self, repo: str, audit_id: str = "", offset: int = 0, limit: int = 5) -> dict[str, Any]:
@@ -396,7 +402,7 @@ class Agent:
         result = self.get_review_issues(repo, limit=10)
         if not result["total"]:
             return {}
-        return {"pending_issues": [{k: row[k] for k in ("issue_id", "title", "severity", "status", "file", "symbol")
+        return {"pending_issues": [{k: row[k] for k in ("issue_id", "title", "severity", "status", "file", "symbol", "github_issue")
                                     if k in row} for row in result["items"]], "pending_count": result["total"]}
 
     def get_file_ranges(self, audit_id: str, ranges: list[dict[str, Any]]) -> dict[str, Any]:
@@ -975,6 +981,10 @@ def run(args):
         if args.tool == "help":
             result = {k: {"usage": str(inspect.signature(getattr(agent, k))),
                           "description": getattr(agent, k).__doc__} for k in TOOLS}
+        elif args.tool == "verify_local_bundle":
+            import gh_bundle
+            request = json.loads(args.arguments)
+            result = gh_bundle.offline(agent, request["audit_id"], Path(request["directory"]))
         elif args.tool in TOOLS:
             result = getattr(agent, args.tool)(**json.loads(args.arguments))
         else:

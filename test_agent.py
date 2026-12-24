@@ -300,7 +300,9 @@ class AgentTests(unittest.TestCase):
                 caps = await session.call_tool("get_capabilities", {})
                 self.assertEqual(set(caps.structuredContent["tools"]), names)
                 self.assertEqual(caps.structuredContent["transport"], "mcp")
-                for name in ("get_test_changes", "get_behavior_summary"):
+                for name in ("get_test_changes", "get_behavior_summary", "get_source_tree",
+                             "get_project_overview", "get_review_coverage", "get_security_overview",
+                             "get_network_inventory", "get_supply_chain_summary", "get_audit_report"):
                     result = await session.call_tool(name, {"audit_id": self.key})
                     self.assertFalse(result.isError, result.content)
                 saved = await session.call_tool("save_review_notes", {

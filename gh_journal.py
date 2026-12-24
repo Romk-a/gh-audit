@@ -54,10 +54,14 @@ def save(history, summary, verdict, findings, limitations, tested_scenarios):
                          (repo, note["audit_id"], json.dumps(note, ensure_ascii=False))).lastrowid
         for item in findings:
             if not isinstance(item, dict) or set(item) - {
-                    "issue_id", "title", "file", "symbol", "severity", "status", "resolution", "evidence"}:
+                    "issue_id", "title", "file", "symbol", "severity", "status", "resolution", "evidence", "github_issue"}:
                 raise ValueError("Unknown finding fields")
             for key, value in item.items():
                 check_text(value, 2048 if key in ("evidence", "resolution") else 512)
+            if "github_issue" in item:
+                number = item["github_issue"]
+                if not number.isascii() or not number.isdecimal() or len(number) > 10 or int(number) < 1:
+                    raise ValueError("Expected a positive GitHub issue number as a string")
             if "issue_id" in item:
                 prior = current(db, repo, item["issue_id"])
                 if not prior or "status" not in item:

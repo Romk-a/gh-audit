@@ -169,3 +169,7 @@ python3 -m unittest discover -s . -v
 # Полный прогон с MCP-клиентом после установки SDK
 .venv/bin/python -m unittest discover -s . -v
 ```
+
+### Расширенная проверка
+
+[Инструменты аудита и примеры](docs/inventory.md) охватывают учёт ревью по файлам, сеть, сборку, зависимости, подписи релизов, связь с GitHub issues и изолированные повторные сборки. Начните с `./run.sh agent get_capabilities` и `get_project_overview`. Итоги доступны через `get_audit_report`. Дополнительные библиотеки перечислены в `requirements-audit.txt`.

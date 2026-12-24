@@ -23,7 +23,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install MCP and regex dependencies
         if: matrix.python != '3.10'
-        run: python -m pip install -r requirements-mcp.txt -r requirements-parsers.txt
+        run: python -m pip install -r requirements-mcp.txt -r requirements-parsers.txt -r requirements-audit.txt
       - name: Check shell wrapper
         run: bash -n run.sh && ./run.sh --help
       - name: Run offline tests

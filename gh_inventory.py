@@ -1,0 +1,369 @@
+"""Audit-scoped inventories. Stored patches are data, never Python imports."""
+from __future__ import annotations
+
+import json
+import re
+import zlib
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import gh_audit as core
+import gh_review
+import gh_dependencies
+import gh_bundle
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS audit_checks (
+    audit_id TEXT, kind TEXT, name TEXT, body BLOB NOT NULL,
+    PRIMARY KEY (audit_id, kind, name)
+);
+"""
+TOOLS = ("get_project_overview", "get_source_tree", "get_source_files", "record_source_review",
+         "get_review_coverage", "get_security_overview", "get_network_inventory",
+         "get_supply_chain_summary", "audit_dependencies", "verify_release_bundle",
+         "sync_review_issues", "get_audit_report")
+
+
+def page(rows, offset, limit):
+    from gh_agent import page as paginate
+    return paginate(rows, offset, limit)
+
+
+def domain(raw):
+    try:
+        host = urlsplit(raw).hostname
+        return host if host and re.fullmatch(r"[a-z0-9._:-]+", host) else None
+    except ValueError:
+        return None
+
+
+SIGNALS = {
+    "credentials": r"(?i)refresh_token|access_token|keychain|keyring|credentials?|api_key|password",
+    "persistence": r"(?i)write_atomic|writefile|fs::write|localstorage|sqlite|to_string_pretty",
+    "process": r"Command::new|subprocess\.|child_process|execSync|os\.system",
+    "permissions": r"chmod|set_permissions|permissions:|sudo\b",
+    "network": r"https?://|\bfetch\(|\.post\(|\.get\(\s*url|bearer_auth",
+    "signing": r"(?i)attestation|signing_key|signing_private|codesign|signtool|gpg --|minisign",
+}
+SIGNALS = {key: re.compile(value) for key, value in SIGNALS.items()}
+SUPPLY = {
+    "permissions": r"\bpermissions:|\b[\w-]+:\s*write\b",
+    "secret-reference": r"secrets[.\[]|GITHUB_TOKEN",
+    "download": r"\b(curl|wget|Invoke-WebRequest|DownloadFile)\b",
+    "integrity": r"(?i)sha(256|512)|checksum|integrity",
+    "signature": SIGNALS["signing"],
+    "lifecycle": r'"(?:preinstall|install|postinstall|prepare)"\s*:',
+}
+METHOD = re.compile(r'(?i)\b(GET|POST|PUT|DELETE|PATCH|HEAD)\s*\(')
+URL = re.compile(r'https?://[^\s"\x27<>\x60]+')
+DATA = {"credential": SIGNALS["credentials"], "identity": re.compile("email|user_id"),
+        "body": re.compile(r"\.json\(|\.form\(|body:|payload")}
+AUTH = re.compile(r"(?i)bearer_auth|authorization|basic_auth|x-api-key")
+
+
+def sensitive_flows(path, rows):
+    """Short, intra-block lexical hints. Keep secret values and raw expressions out of results."""
+    tracked = {}
+    for change, _, number, text in rows:
+        if change in ("header", "summary") or re.match(r"^\s*(?:(?:pub|async)\s+)*(def|fn|function|class)\s", text):
+            tracked.clear()
+        if change not in ("snapshot", "added", "context"):
+            continue
+        if text.strip().startswith(("//", "#", "/*")):
+            continue
+        tracked = {k:v for k,v in tracked.items() if number-v <= 12}
+        variables = set(re.findall(r"\b[A-Za-z_]\w*\b", text))
+        inputs = [tracked[k] for k in variables if k in tracked]
+        if SIGNALS["credentials"].search(text):
+            inputs.append(number)
+        assignment = re.match(r"^\s*(?:(?:let|const|var|mut)\s+)*([a-zA-Z_]\w*)\s*=(?!=)", text)
+        if assignment:
+            name = assignment[1]
+            tracked.pop(name, None)
+            if inputs:
+                tracked[name] = min(inputs)
+        if inputs and change != "context":
+            for sink, pattern in (("disk", SIGNALS["persistence"]), ("request", AUTH),
+                                  ("log", re.compile(r"(?i)\b(?:log|print|debug|info|warn|error)\w*!?\s*\("))):
+                if pattern.search(text):
+                    yield dict(file=path, line=number, source_line=min(inputs), change=change,
+                               category="credential-"+sink+"-hint")
+
+
+def inventory(path, raw, baseline, mode):
+    kind = core.classify_file_kind(path)
+    if kind in ("doc", "test", "lockfile"):
+        return
+    rows = list(gh_review.lines(raw, baseline))
+    constants = {}
+    if mode == "network":
+        for tag, _, _, text in rows:
+            match = re.search(r"""^\s*(?:(?:pub|export)\s+)?(?:(?:const|let|var|static)\s+)?([A-Za-z_]\w*)\s*(?::[^=]{0,100})?=\s*['"](https?://[^'"]+)""", text)
+            if match and tag != "removed":
+                constants[match[1]] = match[2]
+    for i, (change, old, new, line) in enumerate(rows):
+        if change not in ("snapshot", "added", "removed"):
+            continue
+        meta = dict(file=path, line=old or new, change=change)
+        if mode == "network":
+            urls = URL.findall(line)
+            method = METHOD.search(line)
+            ref = re.search(r"\b(?:get|post|put|delete|patch|fetch|urlopen)\(\s*([A-Za-z_]\w*)", line, re.I)
+            if ref and ref[1] in constants and change != "removed" and not urls:
+                urls = [constants[ref[1]]]
+            if not urls and not (method and method[1].lower() != "get" or
+                                 re.search(r'\b(fetch|urlopen)\(|\.get\(\s*(url|endpoint)', line)):
+                continue
+            context = " ".join(x[3] for x in rows[i:i+7] if x[0] in (change, "context")).split(";")[0]
+            for url in urls or [""]:
+                if url and not domain(url) and not method:
+                    continue
+                yield dict(meta, host=domain(url), tls=url.startswith("https:") if url else None,
+                           method=method[1].upper() if method else None,
+                           auth_hint=bool(AUTH.search(context)),
+                           data_hints=[k for k, r in DATA.items() if r.search(context)],
+                           purpose_hint=Path(path).stem, kind=kind,
+                           request_hint=bool(method or ref))
+        elif mode == "supply":
+            if kind != "build" and not path.startswith((".github/", "scripts/")):
+                continue
+            action = re.search(r'\buses:\s*["\x27]?([\w./-]+)@([^\s"\x27]+)', line)
+            if action:
+                yield dict(meta, category="action", action=action[1], pinned=bool(re.fullmatch("[a-fA-F0-9]{40}", action[2])))
+            for category, pattern in SUPPLY.items():
+                if re.search(pattern, line):
+                    yield dict(meta, category=category)
+        else:
+            for category, regex in SIGNALS.items():
+                if regex.search(line):
+                    yield dict(meta, category=category)
+    if mode == "security":
+        yield from sensitive_flows(path, rows)
+        for hit in core.keychain_changes(path, rows):
+            yield dict(file=path, line=hit.line_num, category=hit.category, severity=hit.severity)
+
+
+class Inventory:
+    def _save_checks(self, key, kind, values):
+        with closing(self.db.connect()) as db, db:
+            db.executemany("INSERT OR REPLACE INTO audit_checks VALUES(?,?,?,?)",
+                           ((key, kind, name, zlib.compress(json.dumps(value).encode()))
+                            for name, value in values.items()))
+
+    def _checks(self, key, kind):
+        with closing(self.db.connect()) as db:
+            return {name: json.loads(zlib.decompress(body)) for name, body in db.execute(
+                "SELECT name, body FROM audit_checks WHERE audit_id=? AND kind=?", (key, kind))}
+
+    def _stored(self, key):
+        with closing(self.db.connect()) as db:
+            for path, body in db.execute("SELECT path, content FROM patches WHERE audit_id=? ORDER BY path", (key,)):
+                yield path, json.loads(zlib.decompress(body))
+
+    def _tree(self, key, report):
+        marks = self._checks(key, "review")
+        sizes = {p: len(raw.encode()) for p, raw in self._stored(key)}
+        return [dict(path=f["filename"], kind=f.get("kind") or core.classify_file_kind(f["filename"]),
+                     risk=f.get("risk_score", 0), stored_bytes=sizes.get(f["filename"]),
+                     review=marks.get(f["filename"])) for f in report["files_summary"]]
+
+    def get_source_tree(self, audit_id: str, offset: int = 0, limit: int = 50,
+                        remaining: bool = False) -> dict[str, Any]:
+        """Risk-ranked audited files. Size refers to saved snapshot or diff. Null means missing."""
+        report = self._report(audit_id)
+        rows = self._tree(audit_id, report)
+        return page([r for r in rows if not remaining or not r["review"]], offset, limit)
+
+    def get_source_files(self, audit_id: str, paths: list[str], offset: int = 0,
+                         side: str = "stored") -> dict[str, Any]:
+        """Batch up to 12 saved snapshots/diffs or fetch full base/target sources. Per-file character offsets."""
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 12 or not all(isinstance(p, str) for p in paths):
+            raise ValueError("Expected 1..12 file paths")
+        report = self._report(audit_id)
+        limit = 24000 // len(paths)
+        items = []
+        from gh_agent import page as paginate
+        for path in paths:
+            if side == "stored":
+                raw = self.db.load(audit_id, path=path)
+                items.append(dict(path=path, **paginate(raw, offset, limit, 24000)))
+            else:
+                items.append(self.get_file_content(audit_id, path, side, offset, limit))
+        return dict(items=items, scope=side if side != "stored" else
+                    "snapshot" if report["status"] == "UNAUDITED" else "diff")
+
+    def record_source_review(self, audit_id: str, paths: list[str], note: str,
+                             reviewed: bool = True) -> dict[str, Any]:
+        """Explicit reviewer declaration for saved files or diffs. Never inferred from reads. False clears."""
+        report = self._report(audit_id)
+        if (not isinstance(paths, list) or not 1 <= len(paths) <= 100 or type(reviewed) is not bool
+                or not isinstance(note, str) or not note.strip() or len(note) > 512):
+            raise ValueError("Expected 1..100 paths and a concise review note")
+        allowed = {r["path"] for r in self._tree(audit_id, report)
+                   if r["stored_bytes"] is not None and r["kind"] != "lockfile"}
+        if not all(isinstance(p, str) and p in allowed for p in paths):
+            raise ValueError("Unavailable source or summarized lockfile")
+        mark = dict(note=note, time=datetime.now(timezone.utc).isoformat()) if reviewed else None
+        self._save_checks(audit_id, "review", dict.fromkeys(paths, mark))
+        return self.get_review_coverage(audit_id)
+
+    def get_review_coverage(self, audit_id: str) -> dict[str, Any]:
+        """Separate scanner, explicitly reviewed snapshots/diffs, release digest and dependency coverage."""
+        report = self._report(audit_id)
+        rows = self._tree(audit_id, report)
+        bundle = self._checks(audit_id, "bundle").get("latest", {})
+        deps = self._checks(audit_id, "deps").get("latest", {})
+        return dict(scanner_coverage=report.get("coverage"), source_review_coverage=dict(
+            scope="snapshot" if report["status"] == "UNAUDITED" else "diff", listed=len(rows),
+            reviewed=sum(bool(r["review"]) for r in rows), unavailable=sum(r["stored_bytes"] is None for r in rows),
+            remaining=sum(not r["review"] for r in rows)), binary_coverage=dict(
+            release_assets=len(report["assets"]), **bundle.get("coverage", {})),
+            dependency_coverage=deps.get("coverage"))
+
+    def get_project_overview(self, audit_id: str) -> dict[str, Any]:
+        """Summarize audited tree, entry point candidates, dependency manifests and architecture by path."""
+        report = self._report(audit_id)
+        paths = [f["filename"] for f in report["files_summary"]]
+        return dict(repo=report["repo"], sha=report["latest_sha"], status=report["status"],
+                    extensions=Counter(Path(p).suffix for p in paths).most_common(30),
+                    components=Counter(p.split("/")[0] for p in paths).most_common(30),
+                    entry_points=[p for p in paths if Path(p).stem in ("index","main","__main__","app","lib","server")][:50],
+                    manifests=[p for p in paths if Path(p).name in gh_dependencies.MANIFESTS][:50],
+                    coverage=self.get_review_coverage(audit_id))
+
+    def _inventory(self, key, mode, offset, limit):
+        report = self._report(key)
+        baseline = report["status"] == "UNAUDITED"
+        rows = [row for p, raw in self._stored(key) for row in inventory(p, raw, baseline, mode)]
+        counts = Counter(r.get("category") or r.get("host") or "dynamic" for r in rows)
+        result = dict(scope="snapshot" if baseline else "changed lines", counts=counts.most_common(50),
+                      **page(rows, offset, limit))
+        if mode == "security":
+            result["flow_hints"] = [r for r in rows if "source_line" in r][:20]
+            result["alerts"] = [r for r in rows if r.get("severity")=="HIGH"][:50]
+        if mode == "network":
+            domains = {k: {r["host"] for r in rows if r["change"] == k and r["host"]}
+                       for k in ("added", "removed")}
+            result.update(added_only=sorted(domains["added"] - domains["removed"])[:100],
+                          removed_only=sorted(domains["removed"] - domains["added"])[:100])
+        return result
+
+    def get_network_inventory(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """URL and request hints, not proven traffic. Added/removed domains are relative to changed lines only."""
+        return self._inventory(audit_id, "network", offset, limit)
+
+    def get_security_overview(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Lexical sensitive operations with locations. Group original scanner signals without hiding instances."""
+        result = self._inventory(audit_id, "security", offset, limit)
+        hits = self._report(audit_id)["findings"]
+        result["groups"] = [dict(severity=s, category=c, count=n) for (s,c),n in
+                            Counter((h["severity"], h["category"]) for h in hits).most_common()]
+        return result
+
+    def get_supply_chain_summary(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Build actions, permissions, secrets, downloads, integrity and signing indicators."""
+        return self._inventory(audit_id, "supply", offset, limit)
+
+    def sync_review_issues(self, repo: str, offset: int = 0, limit: int = 10) -> dict[str, Any]:
+        """Read linked GitHub issues. Closure triggers recheck, never local resolution or a GitHub write."""
+        repo = self._entry(repo).repo
+        import gh_journal
+        with closing(self.db.connect()) as db:
+            rows = [r for r in gh_journal.current(db, repo) if r.get("github_issue")]
+        if limit > 20:
+            raise ValueError("At most 20 requests")
+        result = page(rows, offset, limit)
+        for row in result["items"]:
+            number = int(row["github_issue"])
+            issue = self.client.get_json(f"/repos/{repo}/issues/{number}")
+            if issue.get("number") != number or "pull_request" in issue:
+                raise ValueError("Expected linked GitHub issue")
+            row.update(github_state=issue["state"], recheck_required=issue["state"] == "closed"
+                       and row["status"] in gh_journal.ACTIVE)
+        self._save_checks("repo:"+repo.lower(), "linked", {
+            r["issue_id"]:dict(number=r["github_issue"], state=r["github_state"],
+                               checked_at=datetime.now(timezone.utc).isoformat()) for r in result["items"]})
+        return result
+
+    def audit_dependencies(self, audit_id: str, query_osv: bool = False, offset: int = 0,
+                           limit: int = 50, refresh: bool = False) -> dict[str, Any]:
+        """Inventory pinned dependencies. Explicit query_osv sends package names and versions to OSV."""
+        page([], offset, limit)
+        if type(query_osv) is not bool or type(refresh) is not bool:
+            raise ValueError("Expected boolean query_osv and refresh")
+        report = self._report(audit_id)
+        data = self._checks(audit_id, "deps").get("latest")
+        if refresh or not data or (query_osv and not data["osv_requested"]):
+            data = gh_dependencies.analyze(self, report, query_osv)
+            self._save_checks(audit_id, "deps", {"latest": data})
+        rows = data.pop("packages")
+        return dict(data, **page(rows, offset, limit))
+
+    def verify_release_bundle(self, audit_id: str, verify_hashes: bool = True, verify_signatures: bool = True,
+                              verify_attestations: bool = True, compare_embedded_binaries: bool = True,
+                              inspect_installers: bool = True) -> dict[str, Any]:
+        """Recheck pinned release, verify SHA-256, signatures, provenance and inspect packages without running them."""
+        if verify_hashes is not True:
+            raise ValueError("Digest checks cannot be disabled")
+        report = self._report(audit_id)
+        assets = self._assets(report, "target")
+        data = gh_bundle.verify(self, report, assets, verify_signatures, verify_attestations,
+                                compare_embedded_binaries, inspect_installers)
+        self._save_checks(audit_id, "bundle", {"latest": data})
+        return data
+
+    def get_audit_report(self, audit_id: str) -> dict[str, Any]:
+        """Consolidated offline report. Latest explicit review decision is independent of approval."""
+        summary = self._report(audit_id, summary=True)
+        notes = self.get_review_notes(summary["repo"], audit_id, limit=1)["items"]
+        deps = self._checks(audit_id, "deps").get("latest", {})
+        linked = self._checks("repo:"+summary["repo"].lower(), "linked")
+        issues = self.get_review_issues(summary["repo"], limit=100)
+        changed = {r["filename"] for r in self._report(audit_id)["files_summary"]}
+        for issue in issues["items"]:
+            state = linked.get(issue["issue_id"])
+            if state and state["number"] == issue.get("github_issue"):
+                issue["github"] = state
+            issue["recheck_required"] = (issue.get("github",{}).get("state") == "closed"
+                                         or issue.get("file") in changed and issue["audit_id"] != audit_id)
+        project = self.get_project_overview(audit_id)
+        release = self._checks(audit_id, "bundle").get("latest")
+        limits = []
+        coverage = project["coverage"]
+        if not (coverage["scanner_coverage"] or {}).get("complete"):
+            limits.append("scanner coverage incomplete or unknown")
+        if coverage["source_review_coverage"]["remaining"]:
+            limits.append("source review pending")
+        if not deps or deps["coverage"]["partial"] or deps["coverage"]["osv_checked"] < deps["coverage"]["entries"]:
+            limits.append("dependency review incomplete")
+        if not deps or not deps["coverage"]["lockfiles"]:
+            limits.append("no target lockfiles parsed")
+        if summary["assets"] and not release:
+            limits.append("release checks pending")
+        if release:
+            if not release.get("tag_rechecked"):
+                limits.append("offline release verification")
+            if release["coverage"]["digest_checked"] != summary["assets"]:
+                limits.append("missing or failed asset digests")
+            if any(row.get("signature") and not row["signature"].startswith("verified")
+                   for row in release["assets"].values()):
+                limits.append("unverified package signatures")
+            if not release["coverage"]["attestations_verified"]:
+                limits.append("no verified attestations")
+            if any(r.get("inspection") in ("incomplete", "partial") for r in release["assets"].values()):
+                limits.append("partial package inspection")
+        return dict(summary=summary, project=project, limitations=limits,
+                    security=self.get_security_overview(audit_id, limit=5),
+                    behavior=self.get_behavior_summary(audit_id, limit=5),
+                    network=self.get_network_inventory(audit_id, limit=5),
+                    supply_chain=self.get_supply_chain_summary(audit_id, limit=5),
+                    dependencies={k:v for k,v in deps.items() if k != "packages"},
+                    release=release,
+                    authors=dict(Counter(c.get("author") or "unknown" for c in self._report(audit_id)["commits"])),
+                    issues=issues["items"], issue_count=issues["total"],
+                    rebuilds=self._checks(audit_id, "rebuild"),
+                    latest_review=notes[0] if notes else None, verdict=notes[0]["verdict"] if notes else "REVIEW")

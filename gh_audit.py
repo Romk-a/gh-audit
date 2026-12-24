@@ -315,7 +315,7 @@ ADDED_LINE_RULES: list[tuple[str, str, re.Pattern[str], str]] = [
 
 LOCKFILE_NAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-    "Cargo.lock", "poetry.lock", "Pipfile.lock",
+    "Cargo.lock", "uv.lock", "poetry.lock", "Pipfile.lock",
     "go.sum", "composer.lock", "Gemfile.lock",
 }
 DOC_OR_TEST_PATH_RE = re.compile(
@@ -492,6 +492,34 @@ def _check_file_metadata(filename: str, status: str, has_patch: bool, findings: 
         )
 
 
+def keychain_access(filename, lines):
+    """Match the macOS security CLI option in the same short command block."""
+    begin = None
+    for number, line in lines:
+        if line.strip().startswith(("#", "//", "/*")):
+            continue
+        if "add-generic-password" in line:
+            begin = number
+        if begin is not None and number - begin <= 16 and re.search(r"""(?:^|[\s'"])-A(?:$|[\s'",])""", line):
+            yield Finding("HIGH", "keychain-unrestricted", filename, number,
+                          "Keychain item permits access by all applications", "add-generic-password -A")
+            begin = None
+        if ";" in line:
+            begin = None
+
+
+def keychain_changes(filename, rows):
+    """Only flag newly introduced ACL options. Unchanged command arguments provide context."""
+    context = []
+    added = set()
+    for change, _, number, text in rows:
+        if change in ("added", "context", "snapshot"):
+            context.append((number, text))
+            if change != "context":
+                added.add(number)
+    return [hit for hit in keychain_access(filename, context) if hit.line_num in added]
+
+
 def _scan_code_lines(
     filename: str,
     lines: list[tuple[int, str]],
@@ -554,7 +582,12 @@ def _scan_code_lines(
             continue
 
         if len(stripped) > 600:
-            sev = "INFO" if doc_or_test else "HIGH"
+            presentation = (l10n or filename.endswith(".css") or re.search(r"/[a-z]{2}-[A-Z]{2}\.json$", filename) or
+                            (filename.endswith((".jsx", ".tsx")) and stripped.startswith("<")) or
+                            (stripped.startswith("writeFileSync(") and "README.txt" in stripped) or
+                            re.match(r"(?:const HELP: &str = |<[^>]+(?:className|style)=)", stripped))
+            active = re.search(r"(?i)eval\(|exec\(|atob\(|javascript:|https?://|base64|[A-Za-z0-9+/]{300}", text)
+            sev = "INFO" if doc_or_test or (presentation and not active) else "HIGH"
             prefix = "[doc/test] " if doc_or_test else ""
             findings.append(
                 Finding(
@@ -573,7 +606,9 @@ def _scan_code_lines(
             if rule_re.search(text):
                 example = comment and cat in {"pipe-to-shell", "powershell-exec", "powershell-evasion",
                                               "dynamic-eval-exec", "encoded-exec-chain"}
-                eff_sev = "INFO" if doc_or_test or example else sev
+                informational = ((cat == "credential-path" and (l10n or stripped.startswith(("//", "#", "/*", 'return Err("'))))
+                                 or (cat == "npm-lifecycle-hook" and (l10n or re.search(r"/[a-z]{2}-[A-Z]{2}\.json$", filename))))
+                eff_sev = "INFO" if doc_or_test or example or informational else sev
                 eff_msg = f"[doc/test] {msg}" if doc_or_test else f"[comment] {msg}" if comment else msg
                 findings.append(
                     Finding(
@@ -606,6 +641,8 @@ def analyze_baseline_files(
     for filename, content in files_content:
         _check_file_metadata(filename, "baseline", True, findings)
         numbered = [(idx, line) for idx, line in enumerate(content.splitlines(), start=1)]
+        if classify_file_kind(filename) in ("build", "code") and not is_localization_path(filename):
+            findings.extend(keychain_access(filename, numbered))
         _scan_code_lines(filename, numbered, findings, seen_urls, seen_ips, seen_doc_urls)
     return cap_repeated_findings(findings), list(seen_urls.keys()), list(seen_ips.keys()), list(seen_doc_urls.keys())
 
@@ -733,6 +770,7 @@ def analyze_compare_payload(
             continue
         _scan_code_lines(filename, iter_added_lines(patch), findings, seen_urls, seen_ips, seen_doc_urls)
         if classify_file_kind(filename) in ("build", "code"):
+            findings.extend(keychain_changes(filename, gh_review.lines(patch, False)))
             for severity, category, number, change in gh_review.behavior(patch, filename):
                 side = "base" if change == "removed" else "target"
                 findings.append(Finding(severity, category, filename, number,
