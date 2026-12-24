@@ -31,6 +31,7 @@ class AgentTests(unittest.TestCase):
         self.client.api_base = "https://api.github.com"
         self.old = make_tar_gz({"old/a": b"old", "old/b": b"same", "old/c": b"old"})
         self.new = make_tar_gz({"new/a": b"new", "new/b": b"same", "new/.github/workflows/build.yml": b"ci"})
+        self.client.download_bytes.return_value = self.new
         self.assets = [{"name": "new.tgz", "size": len(self.new), "id": 2}]
         self.client.get_latest_target.return_value = {"sha": "2"*40, "tag": "v2", "assets": self.assets}
         self.client.compare.return_value = {"status": "ahead", "commits": [], "files": [
@@ -80,7 +81,7 @@ class AgentTests(unittest.TestCase):
     def test_assets_and_archive_diff(self):
         old = [{"name": "old.tgz", "size": len(self.old), "id": 1}]
         self.client.get_json.side_effect = lambda path: {"assets": old if path.endswith("v1") else self.assets}
-        self.client.download_bytes.side_effect = lambda url: self.old if url.endswith("/1") else self.new
+        self.client.download_bytes.side_effect = lambda url, **kwargs: self.old if url.endswith("/1") else self.new
         self.client.get_tree_items.return_value = [{"path": "a", "sha": core.git_blob_sha1(b"new")}]
         self.assertEqual(self.agent.get_assets(self.key, "base")["items"][0]["id"], 1)
         diff = self.agent.compare_releases(self.key, "old.tgz", "new.tgz")
@@ -300,7 +301,10 @@ class AgentTests(unittest.TestCase):
                 caps = await session.call_tool("get_capabilities", {})
                 self.assertEqual(set(caps.structuredContent["tools"]), names)
                 self.assertEqual(caps.structuredContent["transport"], "mcp")
-                for name in ("get_test_changes", "get_behavior_summary", "get_source_tree",
+                self.assertEqual(caps.structuredContent["api_version"], 3)
+                for name in ("get_behavior_history", "get_argument_changes", "get_asset_hashes",
+                             "get_trust_assessment", "get_external_reviews", "export_sarif", "export_review",
+                             "get_test_changes", "get_behavior_summary", "get_source_tree",
                              "get_project_overview", "get_review_coverage", "get_security_overview",
                              "get_network_inventory", "get_supply_chain_summary", "get_audit_report"):
                     result = await session.call_tool(name, {"audit_id": self.key})

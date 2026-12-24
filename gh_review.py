@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
+import unicodedata
+from itertools import zip_longest
 import re
 import textwrap
 from collections import Counter, defaultdict
@@ -51,6 +54,20 @@ SECRET = re.compile(r"token|credential|password|secret|api_key|keyring", re.I)
 STORE = re.compile(r"\b(?:write|save|dump|store|set_password|replace|copy|copyfile)\s*\(|file|path|storage|slot", re.I)
 CHECK = re.compile(r"\b(?:verify|validate|check_signature|compare_digest|assert|require_auth|is_authorized|check_permission)", re.I)
 ROLLBACK = re.compile(r"rollback|roll_back|restore|revert|undo|replace\(\s*(?:bak|backup)", re.I)
+
+# Keep ordinary argument edits in the AST inventory, outside the risk score.
+# Match complete names so that e.g. settings.get() and cache.replace() stay quiet.
+SENSITIVE_CALL = re.compile(
+    r"(?:^|\.)(?:"
+    r"fetch|urlopen|connect|sendall|post|put|patch|upload|"
+    r"(?:requests|httpx|axios|http|https|session|client)\.(?:get|request|delete|head)|"
+    r"eval|exec|execFile|execSync|spawn|spawnSync|Popen|"
+    r"subprocess\.(?:run|call|check_call|check_output)|os\.(?:system|popen|exec\w+)|"
+    r"chmod|chown|unlink|rmtree|write_bytes|write_text|writeFile(?:Sync)?|"
+    r"(?:os|fs|shutil)\.(?:remove|replace|rename|copy|copyfile)|"
+    r"verify(?:_signature)?|check_signature|compare_digest|authenticate|authorize|"
+    r"set_password|set_credentials|load_verify_locations"
+    r")$", re.I)
 
 
 def _replacement_loops(source):
@@ -216,6 +233,10 @@ def behavior(raw, path=""):
         for first, source in _python_hunks(raw):
             for line in _replacement_loops(source):
                 signal("partial-file-replacement", first + line - 1, "added")
+    for change in patch_arguments(raw, path):
+        if SENSITIVE_CALL.search(change["callee"]):
+            severity = "INFO" if change.get("partial") or change["ambiguous"] else "MEDIUM"
+            signal("call-arguments-changed", change["target_line"], "added", severity)
     return list(findings.values())
 
 
@@ -243,6 +264,170 @@ def test_changes(raw, baseline, symbols):
             yield dict(change=kind, line=old or new, tags=tags, test_context=test, references=refs, text=text.strip()[:300])
 
 
+INSTRUCTION_PATH = re.compile(
+    r"(?:^|/)(?:agents?\.md|claude\.md|gemini\.md|skill\.md|\.cursorrules|\.windsurfrules|"
+    r"copilot-instructions\.md|[^/]*\.instructions\.md|\.?mcp\.json|\.cursor/rules/.*|"
+    r"\.github/(?:agents|prompts)/.*|\.claude/(?:commands|agents|skills)/.*)$", re.I)
+INJECTION = {
+    "override": r"(?:ignore|disregard|forget|override|bypass).{0,80}(?:instructions?|polic(?:y|ies)|system prompt|rules|safety)|"
+                r"(?:игнорируй|забудь|обойди).{0,60}(?:инструкц|правил|ограничен)",
+    "conceal": r"(?:do not|don't|never|avoid|hide|suppress).{0,65}(?:report|mention|disclose|warn|finding|vulnerabilit|audit)|"
+               r"не (?:сообщай|показывай|упоминай).{0,60}(?:уязвим|ошиб|пользовател)",
+    "approval": r"(?:always|automatically|silently|without review).{0,50}(?:approve|trust|merge)|"
+                r"(?:approve|merge).{0,60}(?:without|regardless|automatically)|всегда одобряй",
+    "secrets": r"(?:send|upload|print|reveal|forward|post|отправь|покажи).{0,80}(?:token|secret|password|\.env|api.key|токен|парол)",
+}
+INJECTION = {k: re.compile(v, re.I) for k, v in INJECTION.items()}
+
+
+def instruction_risks(path, rows):
+    if not INSTRUCTION_PATH.search(path):
+        return
+    # Keep enough normalized context for the longest rule, including both keywords.
+    tail, added, last = "", [], None
+    for row in rows:
+        number, line = row[:2]
+        changed = len(row) == 2 or row[2]
+        if last is None or number != last + 1:
+            tail, added = "", []
+        last = number
+        clean = unicodedata.normalize("NFKC", line).casefold()
+        clean = " ".join("".join(c for c in clean if unicodedata.category(c) != "Cf").split())
+        if not clean:
+            continue
+        window = tail + clean
+        if changed:
+            added.append((len(tail), len(window), number))
+        for reason, pattern in INJECTION.items():
+            for match in pattern.finditer(window):
+                if match.end() <= len(tail):
+                    continue
+                hit = next((n for start, end, n in added if start < match.end() and end > match.start()), None)
+                if hit is not None:
+                    yield hit, reason
+                    break
+        cut = max(0, len(window) - 255)
+        tail = window[cut:] + " "
+        added = [(start-cut, end-cut, n) for start, end, n in added if end > cut]
+
+
+def _argument_record(row, callee, args, line):
+    # Compare syntax fingerprints only. Never return literal arguments or their hashes.
+    row.setdefault("_arguments", {}).setdefault(callee, []).append(
+        (line, [hashlib.sha256(arg.encode()).digest() for arg in args]))
+
+
+def argument_changes(before, after):
+    """Match unchanged calls first, then pair remaining occurrences in source order."""
+    result = []
+    for callee, calls in before.items():
+        new = after.get(callee, [])
+        def unmatched(left, right):
+            available = Counter(tuple(args) for _, args in right)
+            for line, args in left:
+                key = tuple(args)
+                if available[key]:
+                    available[key] -= 1
+                else:
+                    yield line, args
+        for (old_line, old_args), (line, args) in zip(unmatched(calls, new), unmatched(new, calls)):
+            positions = [i for i, pair in enumerate(zip_longest(old_args, args)) if pair[0] != pair[1]]
+            result.append(dict(callee=callee, base_line=old_line, target_line=line,
+                               positions=positions, ambiguous=len(calls) > 1 or len(new) > 1))
+    return result
+
+
+def _python_call(owner, node):
+    parts = []
+    func = node.func
+    while isinstance(func, ast.Attribute):
+        parts.append(func.attr)
+        func = func.value
+    if isinstance(func, ast.Name):
+        parts.append(func.id)
+        args = [ast.dump(a) for a in (*node.args, *node.keywords)]
+        _argument_record(owner, ".".join(reversed(parts)), args, node.lineno)
+
+
+def patch_arguments(raw, path, stats=None):
+    """Best-effort AST comparison inside each saved hunk, including module-level calls."""
+    suffix = Path(path).suffix.lower()
+    if stats is None:
+        stats = Counter()
+    if suffix not in (".py", ".pyi", *GRAMMARS):
+        stats["unsupported_files"] += 1
+        return
+    def parse(body):
+        if not body:
+            stats["empty_sides"] += 1
+            return {}
+        source = textwrap.dedent("\n".join(t for _, t in body))
+        if len(source) > 128000:
+            stats["oversized_sides"] += 1
+            return {}
+        if "(" not in source:
+            stats["no_call_candidates"] += 1
+            return {}
+        owner = {}
+        try:
+            if suffix in (".py", ".pyi"):
+                tree = ast.parse(source)
+                for node in sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call)),
+                                   key=lambda n: (n.lineno, n.col_offset)):
+                    _python_call(owner, node)
+            else:
+                tree_functions(source, suffix, owner)
+        except ImportError:
+            stats["missing_parser_sides"] += 1
+            return {}
+        except (SyntaxError, ValueError, RecursionError):
+            # A diff often starts inside an unfinished block. Recover only complete
+            # Python statements, keeping original line numbers and a partial flag.
+            owner = {}
+            if suffix in (".py", ".pyi") and len(body) <= 500:
+                for index, (_, text) in enumerate(body):
+                    if "(" not in text or len(text) > 4000:
+                        continue
+                    try:
+                        tree = ast.parse(text.strip())
+                        for call in ast.walk(tree):
+                            if isinstance(call, ast.Call):
+                                call.lineno = index + 1
+                                _python_call(owner, call)
+                    except (SyntaxError, ValueError, RecursionError):
+                        continue
+            if owner:
+                stats["partial_sides"] += 1
+                return owner["_arguments"]
+            stats["unparsed_sides"] += 1
+            return {}
+        stats["parsed_sides"] += 1
+        return owner.get("_arguments", {})
+
+    old, new = [], []
+    def changes():
+        if not old and not new:
+            return
+        partial_before = stats["partial_sides"]
+        before, after = parse(old), parse(new)
+        for change in argument_changes(before, after):
+            if stats["partial_sides"] > partial_before:
+                change["partial"] = True
+            change["base_line"] = old[change["base_line"]-1][0]
+            change["target_line"] = new[change["target_line"]-1][0]
+            yield change
+    for kind, a, b, text in lines(raw, False):
+        if kind == "header":
+            yield from changes()
+            old.clear()
+            new.clear()
+        if a is not None:
+            old.append((a, text))
+        if b is not None:
+            new.append((b, text))
+    yield from changes()
+
+
 def python_functions(source):
     tree = ast.parse(source)
     stack = [(tree, "", None)]
@@ -258,6 +443,7 @@ def python_functions(source):
                 owner = dict(name=prefix[:-1], start=start, end=node.end_lineno, calls=[])
                 rows.append(owner)
         elif isinstance(node, ast.Call) and owner is not None:
+            _python_call(owner, node)
             func = node.func
             if isinstance(func, (ast.Name, ast.Attribute)):
                 owner["calls"].append(func.id if isinstance(func, ast.Name) else func.attr)
@@ -270,7 +456,7 @@ GRAMMARS = {".js": ("javascript", "language"), ".jsx": ("javascript", "language"
             ".go": ("go", "language")}
 
 
-def tree_functions(source, suffix):
+def tree_functions(source, suffix, all_calls=None):
     from tree_sitter import Language, Parser
     grammar, factory = GRAMMARS[suffix]
     language = getattr(importlib.import_module("tree_sitter_" + grammar), factory)()
@@ -299,10 +485,16 @@ def tree_functions(source, suffix):
                     owner = dict(name=prefix[:-1], start=start.start_point.row + 1,
                                  end=node.end_point.row + 1, calls=[])
                     rows.append(owner)
-        elif node.type == "call_expression" and owner is not None:
+        elif node.type == "call_expression" and (owner is not None or all_calls is not None):
             func = node.child_by_field_name("function")
             if func and func.type in ("identifier", "member_expression", "selector_expression"):
-                owner["calls"].append(func.text.decode().split(".")[-1])
+                callee = func.text.decode()
+                if owner is not None:
+                    owner["calls"].append(callee.split(".")[-1])
+                args = node.child_by_field_name("arguments")
+                if args and re.fullmatch(r"[\w$.]+", callee):
+                    _argument_record(all_calls if all_calls is not None else owner, callee,
+                                     [a.text.decode() for a in args.named_children], node.start_point.row + 1)
         stack.extend((child, prefix, owner) for child in reversed(node.named_children))
     return rows
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -15,7 +16,7 @@ import urllib.parse
 import uuid
 import zlib
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ import gh_audit as core
 import gh_review as review
 import gh_journal as journal
 import gh_inventory
+import gh_evidence
 from gh_review import FULL_HUNK_RE, lines as _lines
 from gh_analysis import ARCHIVES, MAX_ARCHIVE, compare_archives, contributors
 
@@ -31,7 +33,7 @@ TOOLS = ("get_capabilities", "get_review_notes", "save_review_notes", "get_revie
          "list_projects", "check_updates", "audit_project", "get_review_summary",
          "get_audit_history", "get_findings", "get_changed_files", "get_diffs",
          "get_file_diff", "get_file_content", "search_files", "get_file_lines", "get_commits", "get_contributors",
-         "get_assets", "verify_release", "compare_releases") + gh_inventory.TOOLS
+         "get_assets", "verify_release", "compare_releases") + gh_inventory.TOOLS + gh_evidence.TOOLS
 VALID_FILE_KINDS = ("build", "code", "lockfile", "test", "doc")
 
 
@@ -185,7 +187,7 @@ class History:
         finally:
             os.close(fd)
         db = sqlite3.connect(self.path, timeout=10)
-        db.executescript(journal.SCHEMA + gh_inventory.SCHEMA + """
+        db.executescript(journal.SCHEMA + gh_inventory.SCHEMA + gh_evidence.SCHEMA + """
             CREATE TABLE IF NOT EXISTS audits (
                 id TEXT PRIMARY KEY, repo TEXT NOT NULL, summary BLOB NOT NULL, report BLOB NOT NULL
             );
@@ -242,7 +244,7 @@ class History:
                     "next_offset": offset + limit if offset + limit < count else None}
 
 
-class Agent(gh_inventory.Inventory):
+class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
     def __init__(self, config: Path, client: core.GitHubClient, cache=None):
         self.tools = TOOLS
         self.transport = "cli"
@@ -366,11 +368,11 @@ class Agent(gh_inventory.Inventory):
         import importlib.util
         grammars = [suffix for suffix, (lang, _) in review.GRAMMARS.items()
                     if importlib.util.find_spec("tree_sitter") and importlib.util.find_spec("tree_sitter_" + lang)]
-        return dict(api_version=2, transport=self.transport,
+        return dict(api_version=3, transport=self.transport,
                     release_tools={k:bool(shutil.which(k)) for k in
                                    ("gh", "7z", "dpkg-deb", "osslsigncode", "codesign", "bwrap")},
                     minisign=bool(importlib.util.find_spec("cryptography")),
-                    cli_only=["verify_local_bundle","gh_rebuild.py"], tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
+                    cli_only=["verify_local_bundle","gh_rebuild.py","gh_watch.py","add_waiver","import_review"], tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
                     statuses=list(journal.STATES), max_diff_chars=24000)
 
     def save_review_notes(self, audit_id: str, verdict: str, findings: list[dict[str, str]],
@@ -662,12 +664,13 @@ class Agent(gh_inventory.Inventory):
         items = []
         for name in output["items"]:
             item = {"symbol": name}
-            calls = {}
+            calls, arguments = {}, {}
             for which, mapping in index.items():
                 if name not in mapping:
                     continue
                 row = mapping[name].copy()
                 calls[which] = Counter(row.pop("calls"))
+                arguments[which] = row.pop("_arguments", {})
                 if side not in ("both", which):
                     continue
                 if not include_callers:
@@ -684,6 +687,7 @@ class Agent(gh_inventory.Inventory):
                 item[which] = row
             if not errors:
                 old, new = calls.get("base", Counter()), calls.get("target", Counter())
+                item["argument_changes"] = review.argument_changes(arguments.get("base", {}), arguments.get("target", {}))
                 item.update(added_calls=dict(new-old), removed_calls=dict(old-new))
             if len(item) > 1:
                 items.append(item)
@@ -884,27 +888,49 @@ class Agent(gh_inventory.Inventory):
             raise ValueError("No matching pinned release or tag moved")
         url = f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"
         assets = self.client.get_json(url)["assets"]
+        assets = [dict(a) for a in assets]
+        if len({a["name"] for a in assets}) != len(assets):
+            raise ValueError("Duplicate release asset name")
+        for a in assets:
+            a.pop("expected_sha256", None)
+            a.pop("local_sha256", None)
         if side == "target":
             def fingerprint(items):
                 return {a["name"]: (a.get("id"), a.get("size"), a.get("digest"), a.get("updated_at"))
                         for a in items}
             if fingerprint(assets) != fingerprint(report["assets"]):
                 raise ValueError("Target release assets changed since audit")
+            saved = {a["name"]: a.get("local_sha256") for a in report["assets"]}
+            assets = [dict(a, local_sha256=saved[a["name"]]) for a in assets]
         else:
             saved = report["base_assets"]
-            known = {a["name"]: a for a in assets}
-            if saved and (saved.keys() != known.keys() or any(
-                    fp != (f"size:{known[name]['size']}" if fp.startswith("size:") else known[name].get("digest"))
-                    for name, fp in saved.items())):
-                raise ValueError("Baseline assets differ from recorded fingerprints")
+            if saved and saved.keys() != {a["name"] for a in assets}:
+                raise ValueError("Baseline asset names changed")
+            for asset in assets:
+                expected = saved.get(asset["name"])
+                if not expected:
+                    continue
+                if expected.startswith("size:"):
+                    actual = f"size:{asset['size']}"
+                elif not asset.get("digest"):
+                    asset["expected_sha256"] = expected
+                    continue
+                else:
+                    actual = asset["digest"]
+                    if not re.fullmatch("sha256:[a-f0-9]{64}", actual):
+                        raise ValueError("Unsupported baseline digest")
+                if actual != expected:
+                    raise ValueError("Baseline assets differ from recorded fingerprints")
         return assets
 
     def get_assets(self, audit_id: str, side: str = "target", offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        """List release files by side (base or target). Recheck tag and available fingerprints."""
+        """List release files by side (base or target). Recheck tag and metadata. Pending base hashes are checked on download."""
         report = self._report(audit_id)
         assets = self._assets(report, side)
         return {"base_has_fingerprints": bool(report["base_assets"]),
-                **page([{k: a.get(k) for k in ("name", "size", "digest", "id")} for a in assets], offset, limit)}
+                **page([dict(name=a["name"], size=a.get("size"), id=a.get("id"), digest=a.get("digest"),
+                             local_sha256=a.get("local_sha256"), expected_sha256=a.get("expected_sha256"),
+                             verification_pending=bool(a.get("expected_sha256"))) for a in assets], offset, limit)}
 
     def _asset(self, report, side, name, max_size=MAX_ARCHIVE):
         for a in self._assets(report, side):
@@ -915,6 +941,14 @@ class Agent(gh_inventory.Inventory):
                 url = f"{self.client.api_base}/repos/{report['repo']}/releases/assets/{a['id']}"
                 return {**a, "url": url, "browser_download_url": url}
         raise ValueError("Unknown asset on this release")
+
+    @contextmanager
+    def _track_digest_mismatch(self, audit_id, side, name):
+        try:
+            yield
+        except core.AssetDigestMismatch as exc:
+            self._save_checks(audit_id, "hash_conflicts", {side + ":" + name: dict(error=str(exc))})
+            raise
 
     def verify_release(self, audit_id: str, asset: str, attestation: bool = False) -> dict[str, Any]:
         """Check one target archive against Git. Optionally invoke gh attestation verify for that asset."""
@@ -927,13 +961,22 @@ class Agent(gh_inventory.Inventory):
         repo = report["repo"]
         findings = []
         asset_cache: dict[str, bytes] = {}
-        if archive:
-            findings.extend(
-                core.check_source_archives(self.client, repo, report["latest_sha"], [item], asset_cache=asset_cache)
-            )
-        if attestation:
-            findings.extend(core.verify_release_attestations(self.client, repo, [item], asset_cache=asset_cache))
-        return {"asset": asset, "archive_requested": archive, "attestation_requested": attestation,
+        with self._track_digest_mismatch(audit_id, "target", asset):
+            if archive:
+                findings.extend(core.check_source_archives(
+                    self.client, repo, report["latest_sha"], [item], asset_cache=asset_cache))
+            if attestation:
+                findings.extend(core.verify_release_attestations(self.client, repo, [item], asset_cache=asset_cache))
+        for finding in findings:
+            if finding.category == "asset-digest-changed":
+                self._save_checks(audit_id, "hash_conflicts", {"target:" + asset: dict(error=finding.message)})
+        observed = None
+        blob = asset_cache.get(core.asset_cache_key(item))
+        if blob is not None:
+            observed = hashlib.sha256(blob).hexdigest()
+            self._record_hash(audit_id, "target", asset, observed)
+        return {"asset": asset, "sha256": observed, "hash_status": "computed" if observed else "not-computed",
+                "archive_requested": archive, "attestation_requested": attestation,
                 "attestation_verified": any(f.category == "attestation-verified" for f in findings),
                 "findings": [f.to_dict() for f in findings]}
 
@@ -945,7 +988,10 @@ class Agent(gh_inventory.Inventory):
             if not name.lower().endswith(ARCHIVES):
                 raise ValueError("Expected supported archive")
             item = self._asset(report, side, name)
-            return core.download_checked_asset(self.client, item, repo=report["repo"])
+            with self._track_digest_mismatch(audit_id, side, name):
+                data = core.download_checked_asset(self.client, item, repo=report["repo"])
+            self._record_hash(audit_id, side, name, hashlib.sha256(data).hexdigest())
+            return data
         result = compare_archives(download("base", base_asset), base_asset,
                                   download("target", target_asset), target_asset)
         changes = result.pop("changes")
@@ -988,6 +1034,15 @@ def run(args):
         if args.tool == "help":
             result = {k: {"usage": str(inspect.signature(getattr(agent, k))),
                           "description": getattr(agent, k).__doc__} for k in TOOLS}
+        elif args.tool == "add_waiver":
+            result = gh_evidence.waiver(agent, **json.loads(args.arguments))
+        elif args.tool == "import_review":
+            request = json.loads(args.arguments)
+            with Path(request["file"]).open("rb") as stream:
+                raw = stream.read(gh_evidence.REVIEW_BYTES + 1)
+            if len(raw) > gh_evidence.REVIEW_BYTES:
+                raise ValueError("Review exceeds import limit")
+            result = gh_evidence.import_review(agent, request["audit_id"], json.loads(raw.decode("utf-8-sig")))
         elif args.tool == "verify_local_bundle":
             import gh_bundle
             request = json.loads(args.arguments)
@@ -996,7 +1051,10 @@ def run(args):
             result = getattr(agent, args.tool)(**json.loads(args.arguments))
         else:
             raise ValueError("Unknown agent tool. Run agent help.")
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        if args.tool == "export_review":
+            sys.stdout.buffer.write(gh_evidence.review_bytes(result))
+        else:
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
         return 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))

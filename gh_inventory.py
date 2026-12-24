@@ -310,9 +310,14 @@ class Inventory:
         if verify_hashes is not True:
             raise ValueError("Digest checks cannot be disabled")
         report = self._report(audit_id)
-        assets = self._assets(report, "target")
-        data = gh_bundle.verify(self, report, assets, verify_signatures, verify_attestations,
-                                compare_embedded_binaries, inspect_installers)
+        try:
+            assets = self._assets(report, "target")
+            data = gh_bundle.verify(self, dict(report, audit_id=audit_id), assets, verify_signatures, verify_attestations,
+                                    compare_embedded_binaries, inspect_installers)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._save_checks(audit_id, "bundle", {"latest": dict(error=type(exc).__name__, assets={},
+                warnings=["release recheck failed"], coverage=dict(digest_checked=0, attestations_verified=0))})
+            raise
         self._save_checks(audit_id, "bundle", {"latest": data})
         return data
 
@@ -338,25 +343,30 @@ class Inventory:
             limits.append("scanner coverage incomplete or unknown")
         if coverage["source_review_coverage"]["remaining"]:
             limits.append("source review pending")
-        if not deps or deps["coverage"]["partial"] or deps["coverage"]["osv_checked"] < deps["coverage"]["entries"]:
+        trust = self.get_trust_assessment(audit_id, limit=5)
+        if trust["criteria"]["no_known_advisories"] is None or deps.get("coverage", {}).get("partial"):
             limits.append("dependency review incomplete")
         if not deps or not deps["coverage"]["lockfiles"]:
             limits.append("no target lockfiles parsed")
         if summary["assets"] and not release:
             limits.append("release checks pending")
+        if self._checks(audit_id, "hash_conflicts"):
+            limits.append("conflicting asset hashes")
         if release:
-            if not release.get("tag_rechecked"):
+            if release.get("error"):
+                limits.append("release recheck failed")
+            elif not release.get("tag_rechecked"):
                 limits.append("offline release verification")
             if release["coverage"]["digest_checked"] != summary["assets"]:
                 limits.append("missing or failed asset digests")
-            if any(row.get("signature") and not row["signature"].startswith("verified")
-                   for row in release["assets"].values()):
-                limits.append("unverified package signatures")
+            limits.extend("unverified " + kind for kind in gh_bundle.incomplete_checks(release))
             if not release["coverage"]["attestations_verified"]:
                 limits.append("no verified attestations")
             if any(r.get("inspection") in ("incomplete", "partial") for r in release["assets"].values()):
                 limits.append("partial package inspection")
         return dict(summary=summary, project=project, limitations=limits,
+                    trust=trust,
+                    asset_hashes=self.get_asset_hashes(audit_id)["items"],
                     security=self.get_security_overview(audit_id, limit=5),
                     behavior=self.get_behavior_summary(audit_id, limit=5),
                     network=self.get_network_inventory(audit_id, limit=5),

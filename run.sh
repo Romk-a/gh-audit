@@ -36,11 +36,16 @@ usage() {
   ./run.sh remove owner/repo
   ./run.sh check ...
   ./run.sh agent list_projects
+  ./run.sh watch --once
 EOF
 }
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
+        watch)
+            shift
+            exec "$PYTHON" "${SCRIPT_DIR}/gh_watch.py" -c "$CONFIG" "$@"
+            ;;
         init|add|set-track|remove|list|approve|check|agent|mcp)
             exec "$PYTHON" "${SCRIPT_DIR}/gh_audit.py" -c "$CONFIG" "$@"
             ;;

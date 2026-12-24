@@ -18,6 +18,7 @@ import concurrent.futures
 import dataclasses
 import datetime as dt
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -527,12 +528,16 @@ def _scan_code_lines(
     seen_urls: dict[str, None],
     seen_ips: dict[str, None],
     seen_doc_urls: dict[str, None] | None = None,
+    instruction_rows=None,
 ) -> None:
     """Run added-line heuristic rules, Trojan Source Unicode checks, and extract URLs/IPs."""
     doc_or_test = is_doc_or_test_path(filename)
     l10n = is_localization_path(filename)
     lockfile = is_lockfile(filename)
 
+    for number, reason in gh_review.instruction_risks(filename, lines if instruction_rows is None else instruction_rows):
+        findings.append(Finding("HIGH", "prompt-injection-" + reason, filename, number,
+                                "Potential instruction manipulation in agent configuration"))
     for line_no, text in lines:
         stripped = text.strip()
 
@@ -768,7 +773,9 @@ def analyze_compare_payload(
         _check_file_metadata(filename, status, patch is not None, findings)
         if not patch:
             continue
-        _scan_code_lines(filename, iter_added_lines(patch), findings, seen_urls, seen_ips, seen_doc_urls)
+        target_rows = ((new, text, kind == "added") for kind, _, new, text in gh_review.lines(patch, False)
+                       if new is not None)
+        _scan_code_lines(filename, iter_added_lines(patch), findings, seen_urls, seen_ips, seen_doc_urls, target_rows)
         if classify_file_kind(filename) in ("build", "code"):
             findings.extend(keychain_changes(filename, gh_review.lines(patch, False)))
             for severity, category, number, change in gh_review.behavior(patch, filename):
@@ -788,6 +795,17 @@ class GitHubError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class AssetDigestMismatch(GitHubError):
+    """Downloaded bytes disagree with a known SHA-256."""
+
+
+def check_digest(data, expected):
+    if not isinstance(expected, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", expected):
+        raise GitHubError("Missing or unsupported SHA-256")
+    if expected != "sha256:" + hashlib.sha256(data).hexdigest():
+        raise AssetDigestMismatch("Asset digest mismatch")
 
 
 VERSION_TAG_RE = re.compile(
@@ -836,6 +854,64 @@ def _pick_latest_tag(tags: list[dict[str, Any]], include_prereleases: bool = Fal
     return best[0]
 
 
+@dataclasses.dataclass
+class DownloadBudget:
+    remaining: int = 512 * 1024**2
+    attempts: int = 64
+
+
+def observe_assets(client, repo, assets, *, cache=None, reuse=()):
+    """Fill absent digests from bounded downloads, separately from publisher metadata."""
+    rows, seen = [], set()
+    budget = DownloadBudget()
+    for original in assets:
+        asset = dict(original)
+        name = asset.get("name")
+        if not name or name in seen:
+            raise GitHubError("Missing or duplicate release asset name")
+        seen.add(name)
+        asset.pop("local_sha256", None)
+        asset.pop("hash_error", None)
+        asset.pop("expected_sha256", None)
+        rows.append(asset)
+        if asset.get("digest"):
+            if not isinstance(asset["digest"], str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", asset["digest"]):
+                asset["hash_error"] = "Malformed or unsupported publisher digest"
+            continue
+        size = asset.get("size")
+        if type(size) is not int or size < 0:
+            asset["hash_error"] = "Missing or invalid asset size"
+        elif size > 100 * 1024**2:
+            asset["hash_error"] = "Asset exceeds 100 MiB"
+        elif not budget.attempts:
+            asset["hash_error"] = "Asset download attempt limit reached"
+        elif size > budget.remaining or not budget.remaining:
+            asset["hash_error"] = "Asset download byte budget exceeded"
+        if asset.get("hash_error"):
+            continue
+        item = dict(asset)
+        if type(item.get("id")) is int:
+            item["url"] = f"{client.api_base}/repos/{repo}/releases/assets/{item['id']}"
+        elif not (item.get("browser_download_url") or "").startswith(client.api_base + "/"):
+            asset["hash_error"] = "Missing GitHub asset ID"
+            continue
+        try:
+            budget.attempts -= 1
+            data = download_checked_asset(client, item, repo=repo, budget=budget,
+                                          cache=cache if name in reuse else None)
+            asset["local_sha256"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        except (GitHubError, OSError) as exc:
+            asset["hash_error"] = str(exc)[:200]
+    return rows
+
+
+def pinned_assets(assets):
+    if any(not re.fullmatch(r"sha256:[a-f0-9]{64}", a.get("digest") or a.get("local_sha256") or "")
+           for a in assets):
+        raise GitHubError("Incomplete SHA-256 evidence for release assets")
+    return extract_asset_fingerprints(assets)
+
+
 def extract_asset_fingerprints(assets: list[dict[str, Any]]) -> dict[str, str]:
     """Build {asset_name: digest_or_size_fingerprint} for release tamper tracking."""
     out: dict[str, str] = {}
@@ -845,6 +921,8 @@ def extract_asset_fingerprints(assets: list[dict[str, Any]]) -> dict[str, str]:
             continue
         if a.get("digest"):
             out[name] = str(a["digest"])
+        elif a.get("local_sha256"):
+            out[name] = a["local_sha256"]
         elif a.get("size") is not None:
             out[name] = f"size:{a['size']}"
     return out
@@ -916,17 +994,35 @@ class GitHubClient:
         except urllib.error.URLError as exc:
             raise GitHubError(f"Network error contacting {url}: {exc.reason}") from exc
 
-    def download_bytes(self, url: str) -> bytes:
+    def download_bytes(self, url: str, *, budget: DownloadBudget | None = None) -> bytes:
         req = urllib.request.Request(url, headers={"Accept": "application/octet-stream", "User-Agent": USER_AGENT})
         # Never forward a GitHub bearer token to a redirected storage host.
         if self.token and url.startswith(self.api_base + "/"):
             req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                data = resp.read(100 * 1024 * 1024 + 1)
-                if len(data) > 100 * 1024 * 1024:
-                    raise GitHubError("Asset download exceeds 100 MiB")
-                return data
+                limit = 100 * 1024**2
+                buf = io.BytesIO()
+                while True:
+                    count = min(65536, limit + 1 - buf.tell())
+                    if budget is not None:
+                        count = min(count, budget.remaining + 1)
+                    try:
+                        chunk = resp.read(count)
+                    except http.client.IncompleteRead as exc:
+                        if budget is not None:
+                            budget.remaining = max(0, budget.remaining - len(exc.partial))
+                        raise GitHubError("Incomplete asset download") from exc
+                    if not chunk:
+                        return buf.getvalue()
+                    if budget is not None:
+                        budget.remaining -= len(chunk)
+                        if budget.remaining < 0:
+                            budget.remaining = 0
+                            raise GitHubError("Asset download byte budget exceeded")
+                    buf.write(chunk)
+                    if buf.tell() > limit:
+                        raise GitHubError("Asset download exceeds 100 MiB")
         except urllib.error.URLError as exc:
             raise GitHubError(f"Failed downloading {url}: {exc}") from exc
 
@@ -955,9 +1051,11 @@ class GitHubClient:
         """Fetch release asset fingerprints for a specific tag, returning {} if no GitHub Release exists."""
         try:
             rel = self.get_json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
-        except GitHubError:
-            return {}
-        return extract_asset_fingerprints(rel.get("assets") or [])
+        except GitHubError as exc:
+            if exc.status_code == 404:
+                return {}
+            raise
+        return pinned_assets(observe_assets(self, repo, rel.get("assets") or []))
 
     def get_latest_target(self, entry: ProjectEntry) -> dict[str, Any]:
         """Return target metadata: {tag, sha, published_at, html_url, body, assets, author}."""
@@ -1520,17 +1618,24 @@ def extract_archive_paths(raw_bytes: bytes, filename: str) -> set[str]:
     return inspect_archive_entries(raw_bytes, filename)["paths"]
 
 
+def asset_cache_key(asset):
+    return f"{asset.get('id')}:{asset.get('name')}"
+
+
 def download_checked_asset(
     client: GitHubClient,
     asset: dict[str, Any],
     *,
     repo: str | None = None,
     cache: dict[str, bytes] | None = None,
+    budget: DownloadBudget | None = None,
 ) -> bytes:
     """Check available metadata against exactly the bytes passed to downstream inspections."""
-    cache_key = f"{asset.get('id')}:{asset.get('name')}"
+    cache_key = asset_cache_key(asset)
     if cache is not None and cache_key in cache:
-        return cache[cache_key]
+        data = cache[cache_key]
+        validate_asset_bytes(asset, data)
+        return data
     api_url = asset.get("url")
     if isinstance(api_url, str) and api_url.startswith(client.api_base + "/"):
         download_url = api_url
@@ -1538,16 +1643,31 @@ def download_checked_asset(
         download_url = f"{client.api_base}/repos/{repo}/releases/assets/{asset['id']}"
     else:
         download_url = asset["browser_download_url"]
-    data = client.download_bytes(download_url)
-    digest = asset.get("digest")
-    size = asset.get("size")
-    if size is not None and len(data) != size:
-        raise GitHubError("Asset size mismatch")
-    if digest and digest != "sha256:" + hashlib.sha256(data).hexdigest():
-        raise GitHubError("Asset digest mismatch or unsupported digest")
+    data = client.download_bytes(download_url, budget=budget) if budget else client.download_bytes(download_url)
+    validate_asset_bytes(asset, data)
     if cache is not None:
         cache[cache_key] = data
     return data
+
+
+def validate_asset_bytes(asset, data):
+    if asset.get("size") is not None and len(data) != asset["size"]:
+        raise GitHubError("Asset size mismatch")
+    for field in ("digest", "local_sha256", "expected_sha256"):
+        if asset.get(field):
+            check_digest(data, asset[field])
+
+
+def _record_downloads(report, cache):
+    for asset in report["assets"]:
+        data = cache.get(asset_cache_key(asset))
+        if data is not None:
+            asset["local_sha256"] = "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def archive_candidates(assets):
+    extensions = (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar", ".zip", ".whl")
+    return [a for a in assets if a.get("name", "").lower().endswith(extensions)][:3]
 
 
 def check_source_archives(
@@ -1560,10 +1680,7 @@ def check_source_archives(
 ) -> list[Finding]:
     """Compare uploaded source archive assets against the git tree (paths, blob SHA-1s, symlinks)."""
     findings: list[Finding] = []
-    archive_assets = [
-        a for a in assets
-        if any(a.get("name", "").lower().endswith(ext) for ext in (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar", ".zip", ".whl"))
-    ]
+    archive_assets = archive_candidates(assets)
     if not archive_assets:
         return findings
 
@@ -1577,9 +1694,12 @@ def check_source_archives(
     git_shas = {it["path"]: it["sha"] for it in tree_items if it.get("sha")}
     git_symlinks = {it["path"] for it in tree_items if it.get("mode") == "120000"}
 
-    for asset in archive_assets[:3]:
+    for asset in archive_assets:
         name = asset["name"]
         size = asset.get("size", 0)
+        if type(size) is not int or size < 0:
+            findings.append(Finding("INFO", "tarball-check", name, None, "Missing or invalid asset size"))
+            continue
         if size > 50 * 1024 * 1024:
             findings.append(
                 Finding("INFO", "tarball-check", name, None, f"Skipped archive >50MB ({size} bytes)")
@@ -1670,6 +1790,11 @@ def check_source_archives(
 ATTESTATION_SKIP_EXTS = (".sha256", ".sha512", ".md5", ".sig", ".asc", ".txt", ".md", ".jsonl")
 
 
+def attestation_candidates(assets):
+    return [a for a in assets if a.get("name") and not a["name"].lower().endswith(ATTESTATION_SKIP_EXTS)
+            and type(a.get("size")) is int and 0 <= a["size"] <= 100 * 1024**2][:3]
+
+
 def verify_release_attestations(
     client: GitHubClient,
     repo: str,
@@ -1686,23 +1811,21 @@ def verify_release_attestations(
         )
         return findings
 
-    candidates = [
-        a for a in assets
-        if a.get("name")
-        and not a["name"].lower().endswith(ATTESTATION_SKIP_EXTS)
-        and int(a.get("size") or 0) <= 100 * 1024 * 1024
-    ]
+    candidates = attestation_candidates(assets)
     if not candidates:
         return findings
 
     with tempfile.TemporaryDirectory(prefix="gh_audit_att_") as tmpdir:
-        for asset in candidates[:3]:
+        for asset in candidates:
             name = asset["name"]
             if not asset.get("browser_download_url") and not asset.get("url"):
                 continue
             target_path = Path(tmpdir) / ("asset-" + Path(name).name)
             try:
                 target_path.write_bytes(download_checked_asset(client, asset, repo=repo, cache=asset_cache))
+            except AssetDigestMismatch as exc:
+                findings.append(Finding("CRITICAL", "asset-digest-changed", name, None, str(exc)))
+                continue
             except GitHubError as exc:
                 findings.append(Finding("INFO", "attestation-error", name, None, f"Download failed: {exc}"))
                 continue
@@ -2068,7 +2191,7 @@ BASELINE_SKIP_EXTS = BINARY_EXTENSIONS | {
 
 def _baseline_file_priority(path: str) -> tuple[int, str]:
     low = path.lower()
-    if any(p.search(path) for p, _ in HIGH_RISK_FILE_PATTERNS):
+    if gh_review.INSTRUCTION_PATH.search(path) or any(p.search(path) for p, _ in HIGH_RISK_FILE_PATTERNS):
         return (0, path)
     if Path(low).suffix in BASELINE_PRIORITY_EXTS:
         return (1, path)
@@ -2158,7 +2281,8 @@ def _baseline(client, entry, sha, mode, cache, result):
 def _review_id(entry: ProjectEntry, target: dict[str, Any]) -> str:
     """Bind the baseline and the observed release, independent of GitHub asset order."""
     assets = [
-        {key: asset.get(key) for key in ("name", "id", "size", "digest", "updated_at")}
+        {**{key: asset.get(key) for key in ("name", "id", "size", "digest", "updated_at")},
+         **({"local_sha256": asset["local_sha256"]} if asset.get("local_sha256") else {})}
         for asset in target.get("assets", [])
     ]
     snapshot = {
@@ -2250,6 +2374,20 @@ def audit_project(
 
         # 2. Fetch latest release / tag / branch
         latest = client.get_latest_target(entry)
+        assets = latest.get("assets", [])
+        asset_cache: dict[str, bytes] = {}
+        reuse = set()
+        if latest["sha"] != entry.audited_sha:
+            if check_tarball:
+                reuse.update(a["name"] for a in archive_candidates(assets) if type(a.get("size")) is int
+                             and 0 <= a["size"] <= 50 * 1024**2)
+            if verify_attestations and shutil.which("gh"):
+                reuse.update(a["name"] for a in attestation_candidates(assets))
+        latest = dict(latest, assets=observe_assets(client, entry.repo, assets, cache=asset_cache, reuse=reuse))
+        for asset in latest["assets"]:
+            if asset.get("hash_error") and entry.audited_sha != latest["sha"]:
+                result["findings"].append(Finding("HIGH", "asset-hash-unavailable", asset["name"], None,
+                                                  asset["hash_error"]).to_dict())
         result["latest_tag"] = latest["tag"]
         result["latest_sha"] = latest["sha"]
         result["published_at"] = latest.get("published_at")
@@ -2259,6 +2397,8 @@ def audit_project(
                 "name": a.get("name"),
                 "size": a.get("size"),
                 "digest": a.get("digest"),
+                "local_sha256": a.get("local_sha256"),
+                "hash_error": a.get("hash_error"),
                 "url": a.get("browser_download_url"),
                 "id": a.get("id"),
                 "updated_at": a.get("updated_at"),
@@ -2298,7 +2438,6 @@ def audit_project(
 
             tree_paths, scan_files = _baseline(client, entry, latest["sha"], local_git, git_cache, result)
             base_findings, base_urls, base_ips, base_doc_urls = analyze_baseline_files(scan_files)
-            asset_cache: dict[str, bytes] = {}
             if check_tarball and latest.get("assets"):
                 base_findings.extend(
                     check_source_archives(client, entry.repo, latest["sha"], latest["assets"], asset_cache=asset_cache)
@@ -2308,6 +2447,7 @@ def audit_project(
                     verify_release_attestations(client, entry.repo, latest["assets"], asset_cache=asset_cache)
                 )
 
+            _record_downloads(result, asset_cache)
             all_findings = result["findings"] + [f.to_dict() for f in base_findings]
             sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
             all_findings.sort(key=lambda x: sev_order.get(x["severity"], 9))
@@ -2348,7 +2488,8 @@ def audit_project(
                     base_url=llm_cfg["base_url"],
                     api_key=llm_cfg.get("api_key"),
                 )
-            result["review_id"] = _review_id(entry, latest)
+            if not any(a.get("hash_error") for a in latest["assets"]):
+                result["review_id"] = _review_id(entry, latest)
             return result
 
         if latest["sha"] == entry.audited_sha:
@@ -2372,7 +2513,9 @@ def audit_project(
                     if saved_fp.startswith("size:"):
                         cur_fp = f"size:{asset.get('size')}" if asset.get("size") is not None else None
                     else:
-                        cur_fp = asset.get("digest")
+                        if asset.get("hash_error"):
+                            continue
+                        cur_fp = asset.get("digest") or asset.get("local_sha256")
                     if cur_fp != saved_fp:
                         result["status"] = "TAMPERED_TAG"
                         result["findings"].append(
@@ -2397,7 +2540,14 @@ def audit_project(
                             ).to_dict()
                         )
             if result["status"] != "TAMPERED_TAG":
-                result["status"] = "OK"
+                if any(a.get("hash_error") for a in result["assets"]):
+                    result.update(status="ERROR", error="Unable to recheck release hashes")
+                elif any(fp.startswith("size:") for fp in entry.audited_assets.values()):
+                    result.update(status="UPDATE", review_id=_review_id(entry, latest))
+                    result["findings"].append(Finding("MEDIUM", "legacy-size-pin", "<release-assets>", None,
+                        "Same SHA. Old pin only recorded size. Review current bytes before pinning SHA-256.").to_dict())
+                else:
+                    result["status"] = "OK"
             return result
 
         # 3. Compare audited_sha ... latest_sha
@@ -2501,16 +2651,16 @@ def audit_project(
                     f"Compare status is '{compare_data.get('status')}' — history may have been force-pushed/rewritten",
                 )
             )
-        asset_cache_upd: dict[str, bytes] = {}
         if check_tarball and latest.get("assets"):
             findings.extend(
-                check_source_archives(client, entry.repo, latest["sha"], latest["assets"], asset_cache=asset_cache_upd)
+                check_source_archives(client, entry.repo, latest["sha"], latest["assets"], asset_cache=asset_cache)
             )
         if verify_attestations and latest.get("assets"):
             findings.extend(
-                verify_release_attestations(client, entry.repo, latest["assets"], asset_cache=asset_cache_upd)
+                verify_release_attestations(client, entry.repo, latest["assets"], asset_cache=asset_cache)
             )
 
+        _record_downloads(result, asset_cache)
         # Combine with any prior findings (e.g., repo-archived / tag-repointed)
         all_findings = result["findings"] + [f.to_dict() for f in findings]
         sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
@@ -2560,7 +2710,7 @@ def audit_project(
         result["status"] = "ERROR"
         result["error"] = str(exc)
 
-    if result["status"] == "UPDATE":
+    if result["status"] == "UPDATE" and not any(a.get("hash_error") for a in latest["assets"]):
         result["review_id"] = _review_id(entry, latest)
     return result
 
@@ -2645,6 +2795,8 @@ def print_result(res: dict[str, Any], c: Color, full_diff: bool = False, config:
         print(f"  {c.bold('Release assets:')}")
         for a in res["assets"][:10]:
             dig = f" digest={a['digest']}" if a.get("digest") else ""
+            if a.get("local_sha256"):
+                dig += f" local={a['local_sha256']}"
             print(f"    - {a['name']} ({a['size']} bytes){dig}")
 
     if res.get("llm_verdict"):
@@ -2770,7 +2922,7 @@ def cmd_add(args: argparse.Namespace, client: GitHubClient) -> int:
         entry.audited_tag = target["tag"]
         entry.audited_sha = target["sha"]
         entry.audited_at = dt.datetime.now(dt.timezone.utc).isoformat()
-        entry.audited_assets = extract_asset_fingerprints(target.get("assets", []))
+        entry.audited_assets = pinned_assets(observe_assets(client, entry.repo, target.get("assets", [])))
         print(f"Added {entry.repo} pinned at current latest {target['tag']} ({target['sha'][:12]})")
     else:
         print(f"Added {entry.repo} track={entry.track} (unaudited — run `check` to inspect latest, then `approve`)")
@@ -2843,7 +2995,8 @@ def _approve_review(
 ) -> bool:
     """Revalidate the reviewed target before committing any trust changes."""
     latest = client.get_latest_target(entry)
-    if (_review_id(entry, latest) != review_id
+    latest = dict(latest, assets=observe_assets(client, entry.repo, latest.get("assets", [])))
+    if (any(a.get("hash_error") for a in latest["assets"]) or _review_id(entry, latest) != review_id
             or (tag is not None and tag != latest["tag"])
             or (sha is not None and sha != latest["sha"])):
         print("Review mismatch. Run check again and review the current target.", file=sys.stderr)
@@ -2870,7 +3023,7 @@ def _approve_review(
     approved = dataclasses.replace(
         entry, audited_tag=latest["tag"], audited_sha=latest["sha"],
         audited_at=dt.datetime.now(dt.timezone.utc).isoformat(),
-        audited_assets=extract_asset_fingerprints(latest.get("assets", [])),
+        audited_assets=pinned_assets(latest["assets"]),
         trusted_authors=authors,
     )
     save_projects(path, [approved if item is entry else item for item in entries])
@@ -3402,7 +3555,7 @@ def _add_project_wizard(
             entry.audited_tag = latest["tag"]
             entry.audited_sha = latest["sha"]
             entry.audited_at = dt.datetime.now(dt.timezone.utc).isoformat()
-            entry.audited_assets = extract_asset_fingerprints(latest.get("assets", []))
+            entry.audited_assets = pinned_assets(observe_assets(client, entry.repo, latest.get("assets", [])))
     except GitHubError as exc:
         print(f"Ошибка GitHub API: {exc}")
         return

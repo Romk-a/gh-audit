@@ -204,6 +204,30 @@ def signing_key(agent, report, offline=False):
     return None
 
 
+def needs_attestation(name):
+    return not name.lower().endswith((".json", ".sig", ".minisig", ".txt"))
+
+
+def needs_authenticode(name):
+    return name.lower().endswith((".exe", ".msi"))
+
+
+def incomplete_checks(release):
+    missing = set()
+    for name, row in release.get("assets", {}).items():
+        required = {
+            "attestation": release.get("attestations_requested") and needs_attestation(name),
+            "authenticode": release.get("signatures_requested") and needs_authenticode(name),
+            "codesign": False,  # Only available when inspection discovers an app bundle.
+        }
+        for kind, requested in required.items():
+            if (requested or kind in row) and row.get(kind) != "verified":
+                missing.add(kind)
+        if "signature" in row and row["signature"] not in ("verified", "verified-content-only"):
+            missing.add("signature")
+    return sorted(missing)
+
+
 def verify(agent, report, assets, signatures, attestations, compare, inspect_installers, local=None):
     if not assets:
         raise ValueError("No assets on release")
@@ -229,14 +253,20 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                         raise core.GitHubError("Local file missing or size mismatch")
                     with source.open("rb") as stream:
                         data = stream.read(MAX+1)
-                    if len(data) != a["size"] or a.get("digest") != "sha256:"+hashlib.sha256(data).hexdigest():
-                        raise core.GitHubError("Missing or mismatched saved SHA-256")
-                item.update(sha256=hashlib.sha256(data).hexdigest(),
-                            digest="verified" if a.get("digest") else "missing")
+                    if len(data) != a["size"]:
+                        raise core.GitHubError("Local file size mismatch")
+                    core.check_digest(data, a.get("digest") or a.get("local_sha256"))
+                digest = hashlib.sha256(data).hexdigest()
+                if report.get("audit_id"):
+                    agent._record_hash(report["audit_id"], "target", name, digest)
+                origin = "publisher" if a.get("digest") else "local" if a.get("local_sha256") else "first-observation"
+                item.update(sha256=digest, digest_source=origin,
+                            digest="verified" if origin != "first-observation" else "missing")
                 with (root/name).open("xb") as f:
                     f.write(data)
-            except core.GitHubError as exc:
-                item.update(digest="failed", error=str(exc)[:160])
+            except (core.GitHubError, OSError) as exc:
+                item.update(digest="failed", failure="mismatch" if isinstance(exc, core.AssetDigestMismatch)
+                            else "unavailable", error=str(exc)[:160])
         key, sigs, manifest = None, {}, {}
         warnings = []
         if signatures:
@@ -292,9 +322,9 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                     item["signature"] = (next(iter(statuses)) if len(statuses) == 1 else
                                          "verified-content-only" if all(x.startswith("verified") for x in statuses)
                                          else "mixed-results")
-                if lower.endswith((".exe",".msi")):
+                if needs_authenticode(name):
                     item["authenticode"] = run_check(["osslsigncode","verify","-in",str(path)])
-            if attestations and not lower.endswith((".json", ".sig", ".minisig", ".txt")):
+            if attestations and needs_attestation(name):
                 item["attestation"] = run_check(["gh","attestation","verify",str(path),"-R",repo,
                                                   "--source-digest",sha,"--format","json"])
             if not lower.endswith(PACKAGES) or not (inspect_installers or compare):

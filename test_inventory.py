@@ -19,6 +19,7 @@ import gh_bundle
 import gh_dependencies as deps
 import gh_inventory
 import gh_rebuild
+import gh_watch
 
 
 class InventoryTests(unittest.TestCase):
@@ -293,3 +294,8 @@ class InventoryTests(unittest.TestCase):
         data = gh_rebuild.rebuild(self.agent, key, "pkg", "output", command, 10)
         self.assertEqual(data["builds"], [digest, digest])
         self.assertTrue(self.agent.get_audit_report(key)["rebuilds"]["pkg"]["both_match_release"])
+        recipe = dict(repo=self.repo, asset="pkg", command=command, output="output", timeout=10)
+        with patch.object(self.agent.cache, "ensure_repo", return_value=repo):
+            result, = gh_watch.run_recipes(self.agent, key, [recipe])
+        self.assertEqual(result["outcome"], "match")
+        self.assertEqual(result["expected"], "sha256:"+digest)

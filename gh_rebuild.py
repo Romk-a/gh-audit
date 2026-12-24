@@ -54,10 +54,12 @@ def build(archive, command, output, epoch, timeout):
 
 def rebuild(agent, key, asset, output, command, timeout):
     report = agent._report(key)
-    expected = next((a.get("digest") for a in report["assets"] if a["name"] == asset), None)
+    expected = next((a.get("digest") or a.get("local_sha256") for a in report["assets"] if a["name"] == asset), None)
     if not re.fullmatch("sha256:[a-f0-9]{64}", expected or ""):
         raise ValueError("Select an audited asset with a recorded SHA-256")
     sha = report["latest_sha"]
+    if not re.fullmatch("[a-f0-9]{40}", sha or ""):
+        raise ValueError("Expected a pinned Git SHA")
     git = ["git", "-C", str(agent.cache.repo_dir(report["repo"]))]
     epoch = int(subprocess.check_output([*git, "show", "-s", "--format=%ct", sha]))
     with tempfile.TemporaryDirectory() as tmp:
@@ -66,6 +68,10 @@ def rebuild(agent, key, asset, output, command, timeout):
         hashes = [build(archive, command, output, epoch, timeout) for _ in range(2)]
     result = dict(asset=asset, sha=sha, builds=hashes, repeatable=hashes[0]==hashes[1],
                   both_match_release=all("sha256:"+h == expected for h in hashes))
+    result.update(expected=expected, epoch=epoch, output=output,
+                  recipe_sha256=hashlib.sha256(json.dumps([command, output, timeout]).encode()).hexdigest(),
+                  outcome="match" if result["both_match_release"] else
+                          "release-mismatch" if result["repeatable"] else "non-repeatable")
     agent._save_checks(key, "rebuild", {asset: result})
     return result
 

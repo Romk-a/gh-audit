@@ -675,12 +675,12 @@ class EndToEndMockTests(unittest.TestCase):
             self.assertEqual(len(exported), 2)
 
     def test_asset_digest_tampering_and_attestations(self) -> None:
-        MockGitHubHandler.state["routes"]["/repos/acme/demo/releases/latest"]["assets"][0]["digest"] = "sha256:newbad"
+        MockGitHubHandler.state["routes"]["/repos/acme/demo/releases/latest"]["assets"][0]["digest"] = "sha256:" + "a" * 64
         entry = gh_audit.ProjectEntry(
             repo="acme/demo",
             audited_tag="v1.1.0",
             audited_sha="2222222222222222222222222222222222222222",
-            audited_assets={"demo-1.1.0.tar.gz": "sha256:oldgood"},
+            audited_assets={"demo-1.1.0.tar.gz": "sha256:" + "b" * 64},
         )
         # Keep tag pointing to 2222...
         res = gh_audit.audit_project(self.client, entry)
@@ -690,7 +690,12 @@ class EndToEndMockTests(unittest.TestCase):
         assets = MockGitHubHandler.state["routes"]["/repos/acme/demo/releases/latest"]["assets"]
         with mock.patch("shutil.which", return_value="/usr/bin/gh"):
             mismatch = gh_audit.verify_release_attestations(self.client, "acme/demo", assets)
-        self.assertEqual(mismatch[0].category, "attestation-error")
+        self.assertEqual(mismatch[0].category, "asset-digest-changed")
+        self.assertEqual(mismatch[0].severity, "CRITICAL")
+        assets[0]["digest"] = "sha256:invalid"
+        unavailable = gh_audit.audit_project(self.client, entry)
+        self.assertEqual(unavailable["status"], "ERROR")
+        self.assertFalse(any(f["category"] == "asset-digest-changed" for f in unavailable["findings"]))
         assets[0].pop("digest")
         fake_ok = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="{}", stderr="")
         with mock.patch("shutil.which", return_value="/usr/bin/gh"), mock.patch("subprocess.run", return_value=fake_ok):

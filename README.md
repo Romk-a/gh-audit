@@ -124,4 +124,12 @@ See [security reporting](SECURITY.md) and [development instructions](CONTRIBUTIN
 
 ### Audit inventories and release checks
 
-Run `./run.sh agent get_capabilities` to check for API version 2. Start with `get_project_overview`, page through `get_source_tree` and `get_source_files`, then explicitly record completed reviews with `record_source_review`. Use `get_review_coverage` and `get_audit_report` for progress and evidence. The shared CLI and MCP tools include network, sensitive operation and supply chain inventories, linked issue status, dependency checks and bundle verification. OSV queries require explicit opt-in and disclose package names and versions. Install optional dependencies from `requirements-audit.txt`. Local package directories and isolated rebuild commands are CLI-only. See the [Russian operations guide](docs/inventory.md) for examples and limitations.
+Run `./run.sh agent get_capabilities` to check for API version 3. Start with `get_project_overview`, page through `get_source_tree` and `get_source_files`, then explicitly record completed reviews with `record_source_review`. Use `get_review_coverage` and `get_audit_report` for progress and evidence. The shared CLI and MCP tools include network, sensitive operation and supply chain inventories, linked issue status, dependency checks and bundle verification. OSV queries require explicit opt-in and disclose package names and versions. Install optional dependencies from `requirements-audit.txt`. Local package directories and isolated rebuild commands are CLI-only. See the [Russian operations guide](docs/inventory.md) for examples and limitations.
+
+## History, trust and automation
+
+API 3 adds `get_argument_changes`, `get_behavior_history`, `compare_versions`, `get_asset_hashes`, `get_trust_assessment`, `export_sarif`, `export_review`, `get_external_reviews` and `get_external_review`. The two trust profiles are advisory. Only the local CLI can add expiring exceptions or import external evidence. Review bundles do not grant trust.
+
+When a release lacks publisher digests, checking and approving can each download up to 64 assets (64 attempts, 100 MiB per file, 512 MiB total including partial reads) to pin SHA-256. Missing evidence prevents approval. Legacy size-only pins need a new manual review. Local hashes establish continuity from first observation.
+
+Use `./run.sh watch --once` for a scheduler or `./run.sh watch --interval 3600` for a persistent monitor. It emits JSON lines. Rebuilds require explicitly supplied local recipes. See the [API 3 operations guide](docs/evidence.md).

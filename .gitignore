@@ -12,3 +12,6 @@ projects.json
 .mypy_cache/
 .pytest_cache/
 .DS_Store
+
+*.sarif
+*.gh-review.json
