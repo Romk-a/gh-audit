@@ -4,17 +4,17 @@ The packaged CLI and MCP server require Python 3.11 or later. Use Git and [uv](h
 
 ## From the release
 
-Download the wheel from [GitHub Releases](https://github.com/Romk-a/gh-audit/releases/tag/v1.0.0). Compare the file hash with the published SHA256SUMS. From your download directory run
+Download the wheel from [GitHub Releases](https://github.com/Romk-a/gh-audit/releases/tag/v1.0.1). Compare the file hash with the published SHA256SUMS. From your download directory run
 
 ```bash
-pipx install ./gh_audit_mcp-1.0.0-py3-none-any.whl
+pipx install ./gh_audit_mcp-1.0.1-py3-none-any.whl
 gh-audit-mcp demo
 ```
 
 To run the same release directly from GitHub without a permanent installation use
 
 ```bash
-uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.0 gh-audit-mcp demo
+uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.1 gh-audit-mcp demo
 ```
 
 The distribution name is **gh-audit-mcp**. The PyPI project named gh-audit belongs to another publisher. Check the [project metadata](https://github.com/Romk-a/gh-audit/blob/main/pyproject.toml) before installing.

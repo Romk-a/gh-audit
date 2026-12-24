@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.romk-a/gh-audit -->
+<!-- mcp-name: io.github.Romk-a/gh-audit -->
 ![gh-audit — Before you update, know what changed](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/banner.svg)
 
 [![Tests](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml)
@@ -27,7 +27,7 @@ Release notes say “maintenance update.” Did the installer change? Did someon
 Run `python3 gh_audit.py demo` in a checkout. Or use a single command with [uv](https://docs.astral.sh/uv/) to fetch the release and its dependencies. The demo itself runs offline.
 
 ```bash
-uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.0 gh-audit-mcp demo
+uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.1 gh-audit-mcp demo
 ```
 
 [![Synthetic demo showing a removed verification call and changed release bytes](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.gif)](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.png)

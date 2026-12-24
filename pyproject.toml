@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gh-audit-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Inspect GitHub updates, risk-ranked diffs and release assets with a local CLI and MCP server"
 readme = "README.md"
 license = "MIT"

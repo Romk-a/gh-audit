@@ -1,5 +1,9 @@
 # Release history
 
+## 1.0.1
+
+- Fix the official MCP Registry namespace casing from `io.github.romk-a/gh-audit` to `io.github.Romk-a/gh-audit` in `server.json`, `README.md`, and the publish workflow.
+
 ## 1.0.0
 
 - Review GitHub updates with a local CLI and 46 default MCP tools. Management and approvals remain opt-in.

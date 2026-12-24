@@ -23,13 +23,14 @@ jobs:
           PACKAGE: ${{ inputs.package }}
         run: |
           version=$(jq -r .version server.json)
+          server_name=$(jq -r .name server.json)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$PACKAGE" == mcpb ]]; then
             gh release download "v$version" --dir release
             (cd release && sha256sum -c SHA256SUMS)
             cp release/server.json server.json
           else
-            curl -fsS "https://pypi.org/pypi/gh-audit-mcp/$version/json" | jq -e '.info.description | contains("mcp-name: io.github.romk-a/gh-audit")'
+            curl -fsS "https://pypi.org/pypi/gh-audit-mcp/$version/json" | jq -e --arg marker "mcp-name: $server_name" '.info.description | contains($marker)'
           fi
           curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz -o publisher.tar.gz
           echo 'f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694  publisher.tar.gz' | sha256sum -c
