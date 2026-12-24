@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 import xml.etree.ElementTree as ET
+from urllib.parse import urljoin
 
 import markdown
 
@@ -67,17 +68,20 @@ Compare a GitHub release with the commit you reviewed. Inspect a removed guard, 
 
 [Try it locally](quickstart/) · [Connect an AI agent](mcp/)
 
-## From a trusted checkout
+## Try it with uv
 
 ```bash
-python3 gh_audit.py demo
+uvx gh-audit-mcp demo
 ```
 
-The demo uses synthetic inputs and runs offline. [Read the evidence](examples/) or [download the release](https://github.com/Romk-a/gh-audit/releases/latest).
+The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-audit-mcp/). The demo uses synthetic inputs and runs offline. [Read the evidence](examples/) or [download the release](https://github.com/Romk-a/gh-audit/releases/latest).
 """}
     for key in NAV:
         if key and key != "api":
-            pages[key] = (DOCS/f"{key}.md").read_text()
+            source = (DOCS/f"{key}.md").read_text()
+            # Keep source links navigable in GitHub as well as on Pages.
+            source = re.sub(r"\]\(([a-z-]+)\.md\)", r"](../\1/)", source)
+            pages[key] = re.sub(r"\]\((demo\.png|example\.json)\)", r"](../\1)", source)
     for slug,(name,url,method) in CLIENTS.items():
         pages["integrations/"+slug] = client_doc(slug, name, url, method)
         pages["mcp"] += f"\n- [{name}](../integrations/{slug}/)"
@@ -101,13 +105,16 @@ The demo uses synthetic inputs and runs offline. [Read the evidence](examples/) 
         absolute = URL + (route+"/" if route else "")
         title = raw.splitlines()[0][2:]
         index += f"- [{title}]({absolute})\n"
-        full.append(absolute+"\n\n"+raw)
+        # Combined Markdown has no per-page base URL.
+        expanded = re.sub(r"\]\(([^)\s]+)\)", lambda m: "]("+urljoin(absolute, m[1])+")", raw)
+        full.append(absolute+"\n\n"+expanded)
         ET.SubElement(ET.SubElement(sitemap,"url"), "loc").text = absolute
         language = "ru" if route == "ru" else "en"
         nav = "".join(f'<a href="{prefix}{k + "/" if k else ""}" class="{"active" if k==route else ""}">{v}</a>'
                       for k,v in NAV.items())
         content = markdown.markdown(raw, extensions=["fenced_code", "tables", "toc"])
-        desc = escape(re.sub(r"[#`*]", "", raw.split("\n\n")[1])[:150])
+        summary = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", raw.split("\n\n")[1])
+        desc = escape(re.sub(r"[#`*]", "", summary)[:150])
         schema = json.dumps({"@context":"https://schema.org","@type":["SoftwareSourceCode","SoftwareApplication"],
                              "name":"gh-audit","programmingLanguage":"Python","applicationCategory":"DeveloperApplication",
                              "softwareVersion":VERSION, "codeRepository":REPO,"url":URL,"license":REPO+"/blob/main/LICENSE"})

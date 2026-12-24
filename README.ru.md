@@ -6,6 +6,14 @@
 
 [Сайт](https://romk-a.github.io/gh-audit/ru/) · [Подключение MCP](https://romk-a.github.io/gh-audit/mcp/) · [Пример проверки](https://romk-a.github.io/gh-audit/examples/) · [Релизы](https://github.com/Romk-a/gh-audit/releases)
 
+Быстрый старт через [PyPI](https://pypi.org/project/gh-audit-mcp/) с Python 3.11+ и [uv](https://docs.astral.sh/uv/)
+
+```bash
+uvx gh-audit-mcp demo
+```
+
+Первый запуск скачивает пакет и зависимости. Для постоянной установки используйте `pipx install gh-audit-mcp`. Для подключения к Codex выполните `codex mcp add gh-audit -- uvx gh-audit-mcp mcp`. В [официальном реестре MCP](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest) сервер указан как `io.github.Romk-a/gh-audit`. Для CI доступен [GitHub Action](https://github.com/marketplace/actions/gh-audit-release-review).
+
 Запустите `python3 gh_audit.py demo` из каталога проекта. Демо без сети проверит два синтетических примера. Для разовой проверки через GitHub используйте `python3 gh_audit.py check pallets/click --api-only`.
 
 ![Удаление проверки подписи и смена хеша архива](docs/demo.gif)

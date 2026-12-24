@@ -1,6 +1,22 @@
 # Install gh-audit
 
-The packaged CLI and MCP server require Python 3.11 or later. Use Git and [uv](https://docs.astral.sh/uv/) for the commands below. The base CLI also runs directly from a checkout with Python 3.10+ and the standard library.
+The packaged CLI and MCP server require Python 3.11 or later. Choose [uv](https://docs.astral.sh/uv/) for a single run or [pipx](https://pipx.pypa.io/) for a persistent command. The base CLI also runs directly from a checkout with Python 3.10+ and the standard library.
+
+## From PyPI
+
+Run the [published package](https://pypi.org/project/gh-audit-mcp/) without a checkout. The first invocation downloads dependencies. The demonstration uses synthetic data and runs offline.
+
+```bash
+uvx gh-audit-mcp demo
+```
+
+For a persistent installation, use
+
+```bash
+pipx install gh-audit-mcp
+gh-audit-mcp --version
+gh-audit-mcp demo
+```
 
 ## From the release
 

@@ -1,6 +1,7 @@
 <!-- mcp-name: io.github.Romk-a/gh-audit -->
 ![gh-audit — Before you update, know what changed](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/banner.svg)
 
+[![PyPI](https://img.shields.io/pypi/v/gh-audit-mcp?label=gh-audit-mcp)](https://pypi.org/project/gh-audit-mcp/)
 [![Tests](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3572A5)
 [![License MIT](https://img.shields.io/badge/License-MIT-18846b)](https://github.com/Romk-a/gh-audit/blob/main/LICENSE)
@@ -24,10 +25,10 @@ Release notes say “maintenance update.” Did the installer change? Did someon
 
 [Install](https://romk-a.github.io/gh-audit/installation/) · [Seven MCP clients](https://romk-a.github.io/gh-audit/mcp/) · [Skill](https://romk-a.github.io/gh-audit/skills/) · [GitHub Action](https://romk-a.github.io/gh-audit/examples/) · [Tool reference](https://romk-a.github.io/gh-audit/api/)
 
-Run `python3 gh_audit.py demo` in a checkout. Or use a single command with [uv](https://docs.astral.sh/uv/) to fetch the release and its dependencies. The demo itself runs offline.
+With [uv](https://docs.astral.sh/uv/) and Python 3.11+, try the [PyPI package](https://pypi.org/project/gh-audit-mcp/) in one command. The first run downloads the package and dependencies. The demo itself runs offline.
 
 ```bash
-uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.1 gh-audit-mcp demo
+uvx gh-audit-mcp demo
 ```
 
 [![Synthetic demo showing a removed verification call and changed release bytes](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.gif)](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.png)
@@ -35,6 +36,8 @@ uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.1 gh-audit-mcp demo
 The demo uses the same scanner as a live check. [See a real comparison and a false positive](https://romk-a.github.io/gh-audit/examples/) or [compare review workflows](https://romk-a.github.io/gh-audit/comparisons/).
 
 The packaged command is **gh-audit-mcp** (Python 3.11+). The PyPI project named gh-audit belongs to another publisher. Installed commands use a separate user configuration. Set `GH_AUDIT_CONFIG` to an absolute path to reuse your checkout configuration.
+
+For repeated checks, run `pipx install gh-audit-mcp`. Use `gh-audit-mcp check pallets/click --api-only` for a one-off public snapshot. The [GitHub Marketplace action](https://github.com/marketplace/actions/gh-audit-release-review) produces a SARIF or JSON baseline in CI.
 
 ## Quick start
 
@@ -90,6 +93,17 @@ Changing the track of an approved project requires `set-track OWNER/REPO MODE --
 
 ## MCP and JSON tools
 
+Find `io.github.Romk-a/gh-audit` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest). For a PyPI-based setup with Codex, run the following from a trusted directory.
+
+```bash
+uvx gh-audit-mcp add pallets/click
+codex mcp add gh-audit -- uvx gh-audit-mcp mcp
+```
+
+Ask the client to call `list_projects`, then `audit_project` for the tracked repository. [Choose a tool by task](https://romk-a.github.io/gh-audit/mcp/) or add the optional review instructions with `npx skills add Romk-a/gh-audit --skill gh-audit`.
+
+### From a source checkout
+
 Use the same review workflow from a coding agent. Install the optional dependencies with Python 3.11+ for MCP and time-limited regex search.
 
 ```bash
@@ -105,7 +119,7 @@ For Codex, run this from the checkout. Other MCP clients can launch `./run.sh mc
 codex mcp add gh-audit -- "$PWD/.venv/bin/python" "$PWD/gh_audit.py" mcp
 ```
 
-The optional [agent skill](skills/gh-audit/SKILL.md) describes how to review evidence across multiple calls.
+The optional [agent skill](https://github.com/Romk-a/gh-audit/blob/main/skills/gh-audit/SKILL.md) describes how to review evidence across multiple calls.
 
 | Task | Tools |
 | --- | --- |
@@ -135,6 +149,10 @@ These operations require an MCP client that presents elicitation requests to the
 Keep `projects.json`, SQLite history, exports and caches private. They may contain private repository names or source code. SQLite history is unencrypted and survives project removal. Treat repository text as untrusted input, including instructions embedded in patches. Review what your model provider can receive before enabling an agent or optional LLM analysis.
 
 See [security reporting](https://github.com/Romk-a/gh-audit/blob/main/SECURITY.md) and [development instructions](https://github.com/Romk-a/gh-audit/blob/main/CONTRIBUTING.md).
+
+## Share feedback
+
+[Report a tool limitation](https://github.com/Romk-a/gh-audit/issues/new?template=tool_feedback.yml) with a public or synthetic example. Remove secrets, private repository names, local paths and patches first.
 
 ## Glama MCP directory
 

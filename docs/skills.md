@@ -1,6 +1,6 @@
 # Install the review skill
 
-The skill guides evidence collection in an AI client. First [configure the MCP server](../mcp/) or install the CLI. Review the [skill source](https://github.com/Romk-a/gh-audit/tree/main/skills/gh-audit) and use a supported Node version for the Skills CLI.
+The skill guides evidence collection in an AI client. First [configure the MCP server](mcp.md) or install the CLI. Review the [skill source](https://github.com/Romk-a/gh-audit/tree/main/skills/gh-audit) and use Node 22.20+ with the Skills CLI. The command below fetches the skill directly from GitHub.
 
 ```bash
 npx skills add Romk-a/gh-audit --skill gh-audit

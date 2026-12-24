@@ -1,6 +1,6 @@
 # Run your first review
 
-Run the [offline demo](../examples/) from the installed CLI. It passes a synthetic diff and two fingerprints through the real scanner. It reads no projects and needs no token.
+Run the [offline demo](examples.md) from the installed CLI. It passes a synthetic diff and two fingerprints through the real scanner. It reads no projects and needs no token.
 
 ```bash
 gh-audit-mcp demo
@@ -12,7 +12,7 @@ gh-audit-mcp demo
 gh-audit-mcp check pallets/click --api-only
 ```
 
-A positional target requests a fresh snapshot without altering saved projects. It can fetch GitHub metadata, source files and release assets. UNAUDITED means there is no approved baseline. Check the coverage and omitted files. For more detail see the [security model](../security-model/).
+A positional target requests a fresh snapshot without altering saved projects. It can fetch GitHub metadata, source files and release assets. UNAUDITED means there is no approved baseline. Check the coverage and omitted files. For more detail see the [security model](security-model.md).
 
 ## Track future changes
 

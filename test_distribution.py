@@ -59,6 +59,8 @@ class DistributionTests(unittest.TestCase):
     def test_distribution_metadata(self):
         root = Path(__file__).parent
         server = json.loads((root/"server.json").read_text())
+        # GitHub OIDC authenticates the case-sensitive owner namespace.
+        self.assertEqual(server["name"], "io.github.Romk-a/gh-audit")
         self.assertIn("mcp-name: "+server["name"],(root/"README.md").read_text())
         self.assertEqual(server["packages"][0]["identifier"],"gh-audit-mcp")
         self.assertEqual(server["packages"][0]["version"],server["version"])

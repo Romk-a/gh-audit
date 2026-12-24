@@ -1,6 +1,7 @@
 """Check generated site routes, embedded JSON and the publishing allowlist."""
 from html.parser import HTMLParser
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -31,3 +32,7 @@ for path in root.rglob("*"):
     if path.is_file():
         assert path.name in {"index.html", "tools.json", "example.json", "demo.png", "demo.gif", "site.css",
                              "robots.txt", "llms.txt", "llms-full.txt", "sitemap.xml"}, path
+
+full = (root/"llms-full.txt").read_text()
+for url in re.findall(r"\]\(([^)\s]+)\)", full):
+    assert urlsplit(url).scheme == "https", url
