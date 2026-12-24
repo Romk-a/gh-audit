@@ -8,7 +8,7 @@ We ran the diff scanner on [873d964 → 1aaf467](https://github.com/Romk-a/gh-au
 
 One HIGH signal flagged a removed line in [the old tool list](https://github.com/Romk-a/gh-audit/blob/873d964/gh_agent.py#L34). Comparing the [new line](https://github.com/Romk-a/gh-audit/blob/1aaf467/gh_agent.py#L36) shows the list was extended with evidence tools. The word “verify” in a tool name triggered a false positive. This illustrates why a signal needs a human reading the surrounding code.
 
-This example covers GitHub compare data only. It makes no claim about the safety of a release or its binaries. The [aggregate JSON](../example.json) contains no source text. Reproduce the comparison from the v1.0.0 checkout with GitHub CLI.
+This example covers GitHub compare data only. It makes no claim about the safety of a release or its binaries. The [aggregate JSON](../example.json) contains no source text. Reproduce the comparison from the v1.0.1 checkout with GitHub CLI.
 
 ```bash
 gh api repos/Romk-a/gh-audit/compare/873d964...1aaf467 | python3 scripts/report.py
@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: audit
-        uses: Romk-a/gh-audit@v1.0.0
+        uses: Romk-a/gh-audit@v1.0.1
         with:
           repository: pallets/click
           output: sarif
