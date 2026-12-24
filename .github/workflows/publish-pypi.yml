@@ -1,0 +1,27 @@
+name: Publish PyPI
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Use verified GitHub release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir release
+          (cd release && sha256sum -c SHA256SUMS)
+          mkdir dist
+          cp "release/gh_audit_mcp-${tag#v}-py3-none-any.whl" "release/gh_audit_mcp-${tag#v}.tar.gz" dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          skip-existing: true

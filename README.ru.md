@@ -4,6 +4,14 @@
 
 # gh-audit
 
+[Сайт](https://romk-a.github.io/gh-audit/ru/) · [Подключение MCP](https://romk-a.github.io/gh-audit/mcp/) · [Пример проверки](https://romk-a.github.io/gh-audit/examples/) · [Релизы](https://github.com/Romk-a/gh-audit/releases)
+
+Запустите `python3 gh_audit.py demo` из каталога проекта. Демо без сети проверит два синтетических примера. Для разовой проверки через GitHub используйте `python3 gh_audit.py check pallets/click --api-only`.
+
+![Удаление проверки подписи и смена хеша архива](docs/demo.gif)
+
+Пакет и команда называются `gh-audit-mcp` и требуют Python 3.11+. Имя gh-audit на PyPI занято другим проектом. Для работы с прежней историей укажите в `GH_AUDIT_CONFIG` абсолютный путь к существующему projects.json.
+
 Локальный CLI-инструмент для аудита обновлений open-source проектов на GitHub.
 
 Вместо слепого доверия Release Notes утилита:

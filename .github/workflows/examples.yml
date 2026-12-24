@@ -1,0 +1,27 @@
+name: Examples
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 gh_audit.py demo --json | jq -e '.same_tag.status == "TAMPERED_TAG"'
+      - run: python3 -m unittest test_distribution
+      - if: github.event_name == 'workflow_dispatch'
+        id: audit
+        uses: ./
+        with:
+          repository: Romk-a/gh-audit
+          token: ${{ github.token }}
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          REPORT: ${{ steps.audit.outputs.report }}
+        run: jq -e '.version == "2.1.0"' "$REPORT"

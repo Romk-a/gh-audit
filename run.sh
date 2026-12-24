@@ -46,7 +46,7 @@ if [[ $# -gt 0 ]]; then
             shift
             exec "$PYTHON" "${SCRIPT_DIR}/gh_watch.py" -c "$CONFIG" "$@"
             ;;
-        init|add|set-track|remove|list|approve|check|agent|mcp)
+        demo|init|add|set-track|remove|list|approve|check|agent|mcp)
             exec "$PYTHON" "${SCRIPT_DIR}/gh_audit.py" -c "$CONFIG" "$@"
             ;;
     esac

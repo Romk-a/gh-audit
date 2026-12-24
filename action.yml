@@ -1,0 +1,33 @@
+name: gh-audit release review
+description: Inspect a GitHub project's current release or source baseline and produce SARIF or JSON.
+author: Romk-a
+branding:
+  icon: shield
+  color: blue
+inputs:
+  repository:
+    description: GitHub owner/repo to inspect
+    required: true
+  output:
+    description: sarif or json
+    default: sarif
+  token:
+    description: Optional read-only GitHub token for this repository
+    required: false
+outputs:
+  report:
+    description: Absolute path of the generated report on the runner
+    value: ${{ steps.review.outputs.report }}
+  status:
+    description: Baseline audit status
+    value: ${{ steps.review.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - id: review
+      shell: bash
+      env:
+        GH_AUDIT_REPOSITORY: ${{ inputs.repository }}
+        GH_AUDIT_FORMAT: ${{ inputs.output }}
+        GH_AUDIT_TOKEN: ${{ inputs.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/action.py"

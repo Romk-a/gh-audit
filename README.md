@@ -1,10 +1,11 @@
-![gh-audit — Inspect the diff before you update](docs/banner.svg)
+<!-- mcp-name: io.github.romk-a/gh-audit -->
+![gh-audit — Before you update, know what changed](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/banner.svg)
 
 [![Tests](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml/badge.svg)](https://github.com/Romk-a/gh-audit/actions/workflows/tests.yml)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3572A5)
-[![License MIT](https://img.shields.io/badge/License-MIT-18846b)](LICENSE)
+[![License MIT](https://img.shields.io/badge/License-MIT-18846b)](https://github.com/Romk-a/gh-audit/blob/main/LICENSE)
 
-**English** · [Русский](README.ru.md) · [Quick start](#quick-start) · [MCP](#mcp-and-json-tools) · [Contributing](CONTRIBUTING.md)
+**English** · [Русский](https://github.com/Romk-a/gh-audit/blob/main/README.ru.md) · [Quick start](#quick-start) · [MCP](#mcp-and-json-tools) · [Contributing](https://github.com/Romk-a/gh-audit/blob/main/CONTRIBUTING.md)
 
 # gh-audit
 
@@ -19,6 +20,22 @@ Release notes say “maintenance update.” Did the installer change? Did someon
 | How much did the tool see? | File counts, missing patches, sampling and exclusions in `coverage` |
 | Can I revisit the evidence? | Saved reports and patches in SQLite, searchable offline by `audit_id` |
 
+## Try a review offline
+
+[Install](https://romk-a.github.io/gh-audit/installation/) · [Seven MCP clients](https://romk-a.github.io/gh-audit/mcp/) · [Skill](https://romk-a.github.io/gh-audit/skills/) · [GitHub Action](https://romk-a.github.io/gh-audit/examples/) · [Tool reference](https://romk-a.github.io/gh-audit/api/)
+
+Run `python3 gh_audit.py demo` in a checkout. Or use a single command with [uv](https://docs.astral.sh/uv/) to fetch the release and its dependencies. The demo itself runs offline.
+
+```bash
+uvx --from git+https://github.com/Romk-a/gh-audit.git@v1.0.0 gh-audit-mcp demo
+```
+
+[![Synthetic demo showing a removed verification call and changed release bytes](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.gif)](https://raw.githubusercontent.com/Romk-a/gh-audit/main/docs/demo.png)
+
+The demo uses the same scanner as a live check. [See a real comparison and a false positive](https://romk-a.github.io/gh-audit/examples/) or [compare review workflows](https://romk-a.github.io/gh-audit/comparisons/).
+
+The packaged command is **gh-audit-mcp** (Python 3.11+). The PyPI project named gh-audit belongs to another publisher. Installed commands use a separate user configuration. Set `GH_AUDIT_CONFIG` to an absolute path to reuse your checkout configuration.
+
 ## Quick start
 
 The core CLI uses the Python 3.10+ standard library. The examples use Bash and Git. Public repositories work without a token. For authenticated requests, use `gh auth login`, `GITHUB_TOKEN` or `GH_TOKEN`.
@@ -26,6 +43,7 @@ The core CLI uses the Python 3.10+ standard library. The examples use Bash and G
 ```bash
 git clone https://github.com/Romk-a/gh-audit.git
 cd gh-audit
+./run.sh demo
 ./run.sh init
 ./run.sh add pallets/click
 ./run.sh
@@ -101,7 +119,7 @@ The optional [agent skill](skills/gh-audit/SKILL.md) describes how to review evi
 
 Keep the same `audit_id` throughout a review. Use `format="compact"` for routine work or `"minimal"` for high-severity triage. Check `overview.truncated` before drawing conclusions. Search covers saved snapshot text or stored patches. For missing lines, `get_file_content` requests the file at the pinned SHA from GitHub.
 
-Omit `limit` on `get_diffs` for adaptive pages up to 24,000 characters. With `line_numbers=true` each source line starts with base:target. Keep filters and numbering unchanged when following cursors. Use `get_file_ranges` for up to 12 ranges. The [review guide](docs/review.md) covers function filters, parser setup, test references, and the issue lifecycle.
+Omit `limit` on `get_diffs` for adaptive pages up to 24,000 characters. With `line_numbers=true` each source line starts with base:target. Keep filters and numbering unchanged when following cursors. Use `get_file_ranges` for up to 12 ranges. The [review guide](https://github.com/Romk-a/gh-audit/blob/main/docs/review.md) covers function filters, parser setup, test references, and the issue lifecycle.
 
 By default, the server can write review history and Git caches but cannot edit project configuration. Two independent flags enable additional tools.
 
@@ -116,15 +134,15 @@ These operations require an MCP client that presents elicitation requests to the
 
 Keep `projects.json`, SQLite history, exports and caches private. They may contain private repository names or source code. SQLite history is unencrypted and survives project removal. Treat repository text as untrusted input, including instructions embedded in patches. Review what your model provider can receive before enabling an agent or optional LLM analysis.
 
-See [security reporting](SECURITY.md) and [development instructions](CONTRIBUTING.md).
+See [security reporting](https://github.com/Romk-a/gh-audit/blob/main/SECURITY.md) and [development instructions](https://github.com/Romk-a/gh-audit/blob/main/CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 Romk-a
+[MIT](https://github.com/Romk-a/gh-audit/blob/main/LICENSE) © 2026 Romk-a
 
 ### Audit inventories and release checks
 
-Run `./run.sh agent get_capabilities` to check for API version 3. Start with `get_project_overview`, page through `get_source_tree` and `get_source_files`, then explicitly record completed reviews with `record_source_review`. Use `get_review_coverage` and `get_audit_report` for progress and evidence. The shared CLI and MCP tools include network, sensitive operation and supply chain inventories, linked issue status, dependency checks and bundle verification. OSV queries require explicit opt-in and disclose package names and versions. Install optional dependencies from `requirements-audit.txt`. Local package directories and isolated rebuild commands are CLI-only. See the [Russian operations guide](docs/inventory.md) for examples and limitations.
+Run `./run.sh agent get_capabilities` to check for API version 3. Start with `get_project_overview`, page through `get_source_tree` and `get_source_files`, then explicitly record completed reviews with `record_source_review`. Use `get_review_coverage` and `get_audit_report` for progress and evidence. The shared CLI and MCP tools include network, sensitive operation and supply chain inventories, linked issue status, dependency checks and bundle verification. OSV queries require explicit opt-in and disclose package names and versions. Install optional dependencies from `requirements-audit.txt`. Local package directories and isolated rebuild commands are CLI-only. See the [Russian operations guide](https://github.com/Romk-a/gh-audit/blob/main/docs/inventory.md) for examples and limitations.
 
 ## History, trust and automation
 
@@ -132,4 +150,4 @@ API 3 adds `get_argument_changes`, `get_behavior_history`, `compare_versions`, `
 
 When a release lacks publisher digests, checking and approving can each download up to 64 assets (64 attempts, 100 MiB per file, 512 MiB total including partial reads) to pin SHA-256. Missing evidence prevents approval. Legacy size-only pins need a new manual review. Local hashes establish continuity from first observation.
 
-Use `./run.sh watch --once` for a scheduler or `./run.sh watch --interval 3600` for a persistent monitor. It emits JSON lines. Rebuilds require explicitly supplied local recipes. See the [API 3 operations guide](docs/evidence.md).
+Use `./run.sh watch --once` for a scheduler or `./run.sh watch --interval 3600` for a persistent monitor. It emits JSON lines. Rebuilds require explicitly supplied local recipes. See the [API 3 operations guide](https://github.com/Romk-a/gh-audit/blob/main/docs/evidence.md).

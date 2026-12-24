@@ -1,4 +1,4 @@
 interface:
   display_name: "gh-audit"
-  short_description: "Проверка обновлений и релизов GitHub"
-  default_prompt: "Используй $gh-audit для проверки обновлений отслеживаемых проектов GitHub."
+  short_description: "Review GitHub updates and release integrity"
+  default_prompt: "Use $gh-audit to review my tracked GitHub updates and explain the evidence before installation."

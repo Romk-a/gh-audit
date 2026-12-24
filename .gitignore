@@ -15,3 +15,8 @@ projects.json
 
 *.sarif
 *.gh-review.json
+dist/
+build/
+*.egg-info/
+_site/
+.mcpregistry_*

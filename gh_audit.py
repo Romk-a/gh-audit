@@ -2809,7 +2809,7 @@ def print_result(res: dict[str, Any], c: Color, full_diff: bool = False, config:
         print(res["patch_text"])
 
     if config is not None and res.get("review_id"):
-        command = ["python3", "gh_audit.py"]
+        command = [sys.argv[0]] if Path(sys.argv[0]).name == "gh-audit-mcp" else ["python3", "gh_audit.py"]
         if config != DEFAULT_CONFIG_PATH:
             command.extend(["-c", str(config)])
         command.extend(["approve", res["repo"], "--review", res["review_id"]])
@@ -3118,7 +3118,13 @@ def _audit_entries_parallel(
 
 def cmd_check(args: argparse.Namespace, client: GitHubClient, c: Color) -> int:
     path = Path(args.config)
-    entries = load_projects(path)
+    if getattr(args, "target", None):
+        if args.repo:
+            raise ValueError("Choose either a one-off target or --repo for a tracked project")
+        name = normalize_repo_name(args.target)
+        entries = [ProjectEntry(name, track=resolve_track(client, name, "auto"))]
+    else:
+        entries = load_projects(path)
     if not entries:
         print(f"No projects in {path}. Add one with: gh_audit.py add owner/repo")
         return 1
@@ -3212,7 +3218,7 @@ def cmd_check(args: argparse.Namespace, client: GitHubClient, c: Color) -> int:
         if not display_results and getattr(args, "only_actionable", False):
             print(c.green(f"All {len(results)} tracked project(s) are up-to-date [OK]."))
         for res in display_results:
-            print_result(res, c, full_diff=args.full_diff, config=path)
+            print_result(res, c, full_diff=args.full_diff, config=None if getattr(args, "target", None) else path)
 
     return exit_code
 
@@ -3729,6 +3735,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=False)
 
+    demo = sub.add_parser("demo", help="Run the offline demonstration on synthetic release data")
+    demo.add_argument("--json", action="store_true")
     p_init = sub.add_parser("init", help="Create empty projects.json")
     p_init.add_argument("--force", action="store_true")
 
@@ -3766,6 +3774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--trust-authors", action="store_true", help="Add commit authors in range to trusted_authors")
 
     p_chk = sub.add_parser("check", help="Check repos for updates, tag tampering, and suspicious code diffs")
+    p_chk.add_argument("target", nargs="?", help="Check owner/repo once without saving a baseline")
     p_chk.add_argument("--repo", default=None, help="Check only a single owner/repo")
     p_chk.add_argument("--only-actionable", action="store_true", help="Hide up-to-date [OK] repos from output")
     p_chk.add_argument("--full-diff", action="store_true", help="Print full unified diff")
@@ -3791,6 +3800,9 @@ def main(argv: list[str] | None = None) -> int:
     use_color = sys.stdout.isatty() and not args.no_color
     c = Color(use_color)
 
+    if args.command == "demo":
+        from gh_launch import demo
+        return demo(args.json)
     if args.command == "init":
         return cmd_init(args)
     if args.command == "remove":

@@ -1,0 +1,11 @@
+# Publishing gh-audit
+
+The default branch builds the distribution, validates metadata, runs the test matrix and deploys the public documentation. Pages publishes only the generated site. The API index comes from the registered methods. Run `python3 scripts/site.py` with Markdown installed, then `python3 scripts/check_site.py`. Use `python3 scripts/record.py` with rsvg-convert, ImageMagick and DejaVu Sans Mono to refresh the offline example.
+
+1. Update the version in pyproject.toml and both version fields in server.json. Update release links, CLI examples and CHANGELOG.md. Check the README's mcp-name marker. Run `bash scripts/release.sh` in a fresh Python 3.12 environment with build and twine installed and a clean dist directory.
+2. Check CI on the intended main commit. Run the Release workflow manually from main. It creates a new version tag and GitHub release with a wheel, source distribution, MCPB, bundle registry descriptor and checksums. Inspect the release before distributing it.
+3. Run Publish PyPI. The trusted publisher must point to Romk-a/gh-audit, publish-pypi.yml, environment pypi. The workflow reuses the latest release files and short-lived OIDC credentials. Verify the resulting project, version and hashes before sharing package installation commands.
+4. Run Publish MCP Registry once for this version. Choose pypi for the Python package or mcpb for the GitHub-hosted bundle. Check the public Registry entry after publication. The release descriptor for MCPB contains its SHA-256. The repository descriptor describes the PyPI alternative.
+5. Check the published docs, skill discovery and packaged client startup. The Examples workflow has a manual integration test that scans this repository through the composite action.
+
+Traffic snapshot retains weekly public counters as Actions artifacts for up to 90 days. Optional TRAFFIC_TOKEN requires repository administration read permission for the extra GitHub traffic endpoints. Only enable it if those aggregate counts may be visible to repository readers. Keep tokens out of the checkout. The comparison workflow drafts aggregate numbers from the latest commit and its first parent. Review scope and false positives before sharing any results externally.

@@ -1,0 +1,14 @@
+{
+  "base": "873d964b9dda7897ccd5b62653d3aa153b1eb62b",
+  "target": "1aaf4674ef50ccc5db07a277d0d5366f0986ef03",
+  "commits": 1,
+  "files": 19,
+  "patches": 19,
+  "additions": 1644,
+  "deletions": 96,
+  "signals": {
+    "INFO": 8,
+    "HIGH": 7,
+    "MEDIUM": 25
+  }
+}
