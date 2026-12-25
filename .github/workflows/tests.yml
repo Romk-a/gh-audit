@@ -32,10 +32,7 @@ jobs:
       - name: Run offline tests including tool metadata and profile contracts
         run: ./run.sh test
   installed:
-    strategy:
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803

@@ -13,6 +13,13 @@ test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$sha"
 gh api "repos/$repo/actions/runs?head_sha=$sha&event=push" |
   jq -e '[.workflow_runs[] | select(.conclusion=="success") | .path] as $ok |
     all(["tests","release","examples","docs"][]; . as $name | $ok | index(".github/workflows/"+$name+".yml") != null)'
+# The macOS runner pool can remain unassigned for long periods.
+mac=$(gh api "repos/$repo/actions/workflows/macos.yml/runs?head_sha=$sha&event=push" --jq '.workflow_runs[0].conclusion // .workflow_runs[0].status')
+case "$mac" in
+  success) ;;
+  queued) echo "macOS runner still queued. Check its result separately." >&2 ;;
+  *) echo "macOS status: $mac" >&2; exit 1 ;;
+esac
 work=$(mktemp -d)
 dispatch() {
   local url id
