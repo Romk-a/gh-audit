@@ -285,3 +285,122 @@ verify=False
         for suffix, code in [(".js", "const f = () => g()"), (".ts", "function f():void {g()}"),
                              (".go", "package main\nfunc f() { g() }\n")]:
             self.assertEqual(gh_review.functions("test"+suffix, code)["f"]["calls"], ["g"])
+
+    def test_graphics_translations_and_real_removals(self):
+        for path, statement in (("app/assets/lang/ar.json", '"DeletedNothingToRestore": "text",'),
+                                ("locales/fr.json", '"name": "Restore"'),
+                                ("Render.java", "canvas.restore();"),
+                                ("Render.java", "shaderSampleCanvas.restoreToCount(save);")):
+            result = gh_review.behavior(diff(statement+"\n", ""), path)
+            self.assertFalse(any("rollback" in category for _, category, *_ in result))
+        for statement in ("database.rollback();", "restore(backup);", "canvas.restore(); restore(backup);"):
+            result = gh_review.behavior(diff(statement+"\n", ""), "Data.java")
+            self.assertIn(("HIGH", "rollback-removed", 1, "removed"), result)
+
+    def test_cross_file_candidate_preserves_warning(self):
+        def change(filename, old, new):
+            return dict(filename=filename, status="modified", patch=diff(old, new))
+        statement = "verifySignature(payload);\n"
+        files = [change("Old.java", statement, ""), change("New.java", "", statement)]
+        self.client.compare.return_value["files"] = files
+        key = self.agent.audit_project(self.repo, local_git=False)["audit_id"]
+        row = next(r for r in self.agent.get_behavior_summary(key)["items"]
+                   if r["category"] == "security-check-removed")
+        self.assertEqual(row["possible_move"], {"file": "New.java", "line": 1})
+        self.assertEqual(row["severity"], "HIGH")
+        hits = self.agent.get_findings(key)["items"]
+        self.assertTrue(any("New.java:1" in h["message"] for h in hits))
+        files.append(change("Other.java", "", statement))
+        hits = core.analyze_compare_payload(dict(files=files))[0]
+        self.assertFalse(any("possible move" in h.message for h in hits))
+
+    def test_binary_media_does_not_hide_unavailable_source(self):
+        files = [dict(filename="icon.WEBP", status="removed", patch=None),
+                 dict(filename="a.java", status="added", patch=None)]
+        self.client.compare.return_value["files"] = files
+        report = self.agent.audit_project(self.repo, local_git=False)
+        self.assertEqual(report["coverage"]["failed_files"], 1)
+        self.assertEqual(report["coverage"]["excluded_binary"], 1)
+        self.assertFalse(report["coverage"]["complete"])
+        files.pop()
+        self.assertTrue(self.agent.audit_project(self.repo, local_git=False)["coverage"]["complete"])
+
+    @unittest.skipUnless(importlib.util.find_spec("tree_sitter_java"), "optional Java parser")
+    def test_java_calls_and_arguments(self):
+        source = "class App { App(){ verify(); } void verify(){ api.send(1); } void verify(int n){} }"
+        functions = gh_review.functions("App.java", source)
+        self.assertEqual(functions["App.verify"]["callers"], ["App.App"])
+        self.assertEqual(functions["App.verify"]["calls"], ["send"])
+        self.assertIn("App.verify#2", functions)
+        changes = list(gh_review.patch_arguments(diff(source+"\n", source.replace("send(1)", "send(2)")+"\n"),
+                                                "App.java"))
+        self.assertEqual(changes[0]["callee"], "api.send")
+        self.assertEqual(changes[0]["base_line"], 1)
+
+    def test_compact_diff_pages_preserve_text(self):
+        expected = self.agent.get_diffs(self.key, line_numbers=True)
+        cursor = ""
+        chunks = []
+        while True:
+            page = self.agent.get_diffs(self.key, cursor=cursor, line_numbers=True, compact=True, limit=17)
+            self.assertEqual(page["skipped_files"], [])
+            self.assertEqual(page["skipped_count"], len(expected["skipped_files"]))
+            self.assertEqual(page["included_count"], len(expected["included_files"]))
+            chunks.append(page["items"])
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual("".join(chunks), expected["items"])
+        with self.assertRaises(ValueError):
+            self.agent.get_diffs(self.key, compact="yes")
+
+    @unittest.skipUnless(importlib.util.find_spec("tree_sitter_kotlin"), "optional Kotlin parser")
+    def test_kotlin_overloads_and_arguments(self):
+        src = """object Guard {
+    fun check() = true
+    fun check(x: Int) = x > 0
+    fun call() = check(1)
+}
+"""
+        rows = gh_review.functions("Guard.kt", src)
+        self.assertEqual(rows["Guard.check"]["callers"], [])
+        self.assertEqual(rows["Guard.check#2"]["callers"], ["Guard.call"])
+        edits = list(gh_review.patch_arguments(diff(src, src.replace("check(1)", "check(2)")), "Guard.kt"))
+        self.assertEqual(edits[0]["callee"], "check")
+        self.assertEqual(edits[0]["target_line"], 4)
+        self.assertIn("run", gh_review.functions("Entry.kts", "fun run() = api.send(1)\n"))
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in (
+        "tree_sitter_java", "tree_sitter_kotlin")), "optional JVM parsers")
+    def test_cross_file_typed_jvm_callers(self):
+        sources = {
+            "Guard.java": "package auth; public class Guard { public void verify(int n) {} }\n",
+            "Use.kt": """package ui
+import auth.Guard as Gate
+class Use(val guard: Gate) {
+    fun ok() = guard.verify(2)
+    fun wrongArity() = guard.verify()
+}
+""",
+            "App.java": """package ui;
+import auth.Guard;
+class App {
+    void run(Guard g) { g.verify(1); }
+    void other(String g) { g.verify(1); }
+}
+""",
+            "Other.java": "package other; class X { void f() { Guard.verify(1); } }\n",
+        }
+        self.client.get_file_text.side_effect = lambda repo, path, sha: sources[path]
+        self.client.compare.return_value["files"] = [
+            dict(filename=path, status="added", patch=diff("", text)) for path, text in sources.items()]
+        key = self.agent.audit_project(self.repo, local_git=False)["audit_id"]
+        result = self.agent.get_changed_functions(key, "Guard.java", cross_file=True, include_source=False)
+        row = result["items"][0]["target"]
+        self.assertEqual({(item["caller"], item["line"]) for item in row["possible_external_callers"]},
+                         {("Use.ok", 4), ("App.run", 4)})
+        self.assertNotIn("source", row)
+        self.assertNotIn("possible_external_callers",
+                         self.agent.get_changed_functions(key, "Guard.java")["items"][0]["target"])
+        with self.assertRaises(ValueError):
+            self.agent.get_changed_functions(key, "Guard.java", cross_file=True, include_callers=False)

@@ -184,6 +184,57 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(list(deps.parse(name,text))[0]["version"],"1.2.3")
 
+    @unittest.skipUnless(importlib.util.find_spec("tomllib") or importlib.util.find_spec("tomli"), "TOML")
+    def test_gradle_inventory(self):
+        key = self.agent.db.save(dict(self.report, audited_sha="2"*40), self.raw)["audit_id"]
+        old = {"build.gradle": "implementation 'a:b:1'\nimplementation 'x:y:1'\n"}
+        new = {"gradle/libs.versions.toml": """
+[versions]
+v = "2"
+[libraries]
+example-api = {group="x", name="y", version.ref="v"}
+lib = "a:b:1"
+[bundles]
+both = ["lib", "example-api"]
+""",
+               "app/build.gradle.kts": """dependencies {
+    implementation(libs.example.api)
+    testImplementation(libs.bundles.both)
+    // implementation("bad:comment:1")
+    /* implementation("bad:block:1") */
+    implementation("org.example:actual:2.1")
+}
+""",
+               "app/gradle.lockfile": "# lock\nx:y:2=debugCompileClasspath,releaseRuntimeClasspath\nempty=test\n"}
+        self.client.get_tree_items.side_effect = lambda repo, sha: [
+            dict(path=p) for p in (new if sha == "1"*40 else old)]
+        self.client.get_file_text.side_effect = lambda repo, p, sha: (new if sha == "1"*40 else old)[p]
+        with patch("urllib.request.urlopen") as network:
+            result = self.agent.audit_dependencies(key)
+            network.assert_not_called()
+        self.assertEqual(result["coverage"]["gradle_declared"], 3)
+        self.assertEqual(result["coverage"]["gradle_locked"], 1)
+        self.assertTrue(result["coverage"]["partial"])
+        self.assertEqual(result["coverage"]["lockfiles"], 1)
+        declared = {p["name"]:p for p in result["items"] if p["evidence"] == "declared"}
+        self.assertEqual(declared["x:y"]["previous_versions"], ["1"])
+        self.assertEqual(len(declared["x:y"]["usages"]), 2)
+        self.assertEqual(declared["a:b"]["changes"], ["declaration-path"])
+        self.assertEqual(core.classify_file_kind("gradle/libs.versions.toml"), "build")
+        self.assertEqual(core.classify_file_kind("app/gradle.lockfile"), "lockfile")
+        self.assertIn("x:y:2", core.summarize_lockfile_patch("gradle.lockfile", "@@ -0,0 +1 @@\n+x:y:2=a"))
+
+    def test_gradle_dynamic_and_malformed(self):
+        self.client.get_tree_items.return_value = [{"path":"app/build.gradle"}, {"path":"gradle.lockfile"}]
+        self.client.get_file_text.side_effect = lambda repo, path, sha: (
+            'implementation("abc:def:1.+")\nimplementation(libs.missing)\n' if path.endswith(".gradle")
+            else "bad line\norg.good:library:1.0=compileClasspath\n")
+        result = self.agent.audit_dependencies(self.key)
+        self.assertTrue(result["coverage"]["partial"])
+        self.assertEqual(len(result["errors"]), 3)
+        self.assertEqual([r["name"] for r in result["items"]], ["org.good:library"])
+        self.assertEqual(core.classify_file_kind("gradle/dependency-locks/runtime.lockfile"), "lockfile")
+
     def test_dependencies(self):
         key = self.agent.db.save(dict(self.report,audited_sha="2"*40),self.raw)["audit_id"]
         self.client.get_tree_items.return_value = [{"path":"go.sum"}]
@@ -217,6 +268,193 @@ class InventoryTests(unittest.TestCase):
         self.client.resolve_ref_sha.return_value = "0"*40
         with self.assertRaises(ValueError):
             self.agent.verify_release_bundle(key)
+
+    def test_local_signature_headers(self):
+        cache = core.LocalGitCache(self.directory)
+        rows = [("a", "N"), ("b", "N"), ("c", "N"), ("d", "G"), ("e", "B"), ("f", "N")]
+        log = "".join(f"{sha*40}\0Name\0email\0{flag}\0subject\0" for sha, flag in rows)
+        raw = (f"commit {'a'*40}\ngpgsig -----BEGIN SSH SIGNATURE-----\n data\n\n    msg\0"
+               f"commit {'b'*40}\ngpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n\n    msg\0"
+               f"commit {'c'*40}\nmergetag x\n gpgsig nested\n\ngpgsig in message\0")
+        with patch.object(cache, "_run_git", side_effect=[log, raw]):
+            commits = cache._local_commits(self.directory, "a..b")
+        states = [core._origin(cm, set())["signature_status"] for cm in commits]
+        self.assertEqual(states, ["unverified", "unverified", "unsigned", "verified", "invalid", "unverified"])
+        self.assertEqual(core._origin(commits[0], set())["verification_reason"], "signature_present")
+
+    def test_android_sdk_defaults_and_precedence(self):
+        home = self.directory
+        for platform, relative in [("linux", "Android/Sdk"), ("darwin", "Library/Android/sdk"),
+                                   ("win32", "custom/Android/Sdk")]:
+            with self.subTest(platform=platform), patch.object(gh_bundle.sys, "platform", platform), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(home/"custom")}, clear=True):
+                self.assertEqual(list(gh_bundle.android_sdk_roots()), [home/relative])
+        sdk = home / "Android" / "Sdk"
+        for version in ("9.0.0", "36.0.1", "37.0.0-rc1"):
+            (sdk/"build-tools"/version).mkdir(parents=True)
+        explicit = home/"explicit"
+        (explicit/"build-tools"/"34.0.0").mkdir(parents=True)
+        with patch.object(gh_bundle.sys, "platform", "linux"), patch.object(Path, "home", return_value=home), \
+                patch.dict(os.environ, {}, clear=True), patch.object(shutil, "which", side_effect=lambda p: p if Path(p).is_absolute() else None):
+            self.assertEqual(gh_bundle.android_tool("aapt"), str(sdk/"build-tools"/"36.0.1"/"aapt"))
+            os.environ["ANDROID_HOME"] = str(explicit)
+            self.assertEqual(gh_bundle.android_tool("aapt"), str(explicit/"build-tools"/"34.0.0"/"aapt"))
+            with patch.object(shutil, "which", return_value="from-path"):
+                self.assertEqual(gh_bundle.android_tool("aapt"), "from-path")
+
+    def test_apk_without_optional_tools(self):
+        with patch.object(gh_bundle, "android_tool", return_value=None), \
+                patch.object(importlib.util, "find_spec", return_value=None):
+            broken = gh_bundle.apk_metadata(self.directory/"absent.apk")
+            self.assertTrue(broken["apk_files_error"])
+            self.assertEqual(broken["apk_signature"], "tool-unavailable")
+            self.assertEqual(broken["apk_manifest"], "tool-unavailable")
+            self.assertFalse(gh_bundle.android_capabilities()["pyaxmlparser"])
+
+    @unittest.skipUnless(importlib.util.find_spec("pyaxmlparser"), "optional Android parser")
+    def test_apk_binary_manifest_without_sdk(self):
+        # aapt2 link, API 36. Requests INTERNET and defines (but never requests) a PRIVATE permission.
+        import zlib
+        raw = zlib.decompress(base64.b64decode(
+            b"eJyVUstKw0AUPdP0kT60Vbqo6NKFCCboQsSdShcFKaIibksftmjakFRwWVy5cOVn+A1+i7+i506nbYgN6gwnMzn33j"
+            b"P33hkLNmppQGELrymgjMW4jexLxAHRJ3zimfggqgrYIc6JCfFGvBOfxDr10hiiBQ9d+q6hjRH3PgZ4IHOFDu5xw12A"
+            b"kNyIvsDGH7zO+O2QWWinsI9DrjkyQ9oCegy4ApsxxqGyaHn8C+eKDhpo4hp1XHKtcwfsstoxp49juJwhM+sz1qNiyI"
+            b"i47jRvl7zPjF1auvRzf2Rka4Uh/3raY0yuQmuAO6p08aSr8nX1jq7ToxWo/erj4IL5N9itE12L9MOnZ5v5tBgpnSos"
+            b"rV/URa3FbHr6HA+neNR30Eno/n9imvObKtMj1HXvJWQyUTaqXC0oFWSUCgmoCk+Tdwp8cfDJIiv3Tv4lwsvIybvkzJ"
+            b"i3m43YbbZ6exarz5D7gGUZe2H6rznbcKVYrOxXIlzF5HEUy2PV5KEiecjIGH1ZrVhds7hlesUEvbzRyyfoFRN46ZNK"
+            b"6Os3dGW/dA=="
+        ))
+        path = self.directory/"fixture.apk"
+        with patch.object(gh_bundle, "android_tool", return_value=None):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("AndroidManifest.xml", raw)
+            meta = gh_bundle.apk_metadata(path)
+            self.assertEqual(meta["apk_manifest_source"], "pyaxmlparser")
+            self.assertEqual(meta["package"], "org.example.demo")
+            self.assertEqual(meta["permissions"], ["android.permission.INTERNET"])
+            self.assertEqual(meta["apk_signature"], "tool-unavailable")
+            for bad in (b"broken", b"x" * (4 * gh_bundle.MIB + 1)):
+                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("AndroidManifest.xml", bad)
+                self.assertEqual(gh_bundle.apk_metadata(path)["apk_manifest"], "error")
+
+    def test_apk_compare_and_bundle(self):
+        def apk(data):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                archive.writestr("AndroidManifest.xml", b"manifest")
+                archive.writestr("classes.dex", data)
+            return buf.getvalue()
+
+        old, new = apk(b"old"), apk(b"new")
+        base = dict(id=1, name="old.apk", size=len(old))
+        target = dict(id=2, name="new.APK", size=len(new), digest="sha256:"+hashlib.sha256(new).hexdigest())
+        report = dict(self.report, audited_tag="v0", audited_sha="0"*40, assets=[target], base_assets={})
+        key = self.agent.db.save(report, self.raw)["audit_id"]
+        self.client.resolve_ref_sha.side_effect = lambda repo, tag: tag[1]*40
+        self.client.get_json.side_effect = lambda url: {"assets": [base if url.endswith("v0") else target]}
+        self.client.download_bytes.side_effect = lambda url, **kw: old if url.endswith("/1") else new
+
+        def parse(args, limit):
+            previous = args[-1].endswith("base.apk")
+            if args[0] == "apksigner":
+                digest = ("a" if previous else "b") * 64
+                return f"Number of signers: 1\nSigner #1 certificate SHA-256 digest: {digest}\n".encode()
+            permission = "READ" if previous else "WRITE"
+            return f"package: org.app\nuses-permission: name='{permission}'\npermission: org.app.TEST\n".encode()
+
+        with patch.object(gh_bundle, "android_tool", side_effect=lambda name: name), \
+                patch.object(gh_bundle, "bounded", side_effect=parse):
+            result = self.agent.compare_releases(key, "old.apk", "new.APK")
+            self.assertEqual(result["items"][0]["path"], "classes.dex")
+            diff = result["apk"]
+            self.assertIs(diff["same_signers"], False)
+            trust = self.agent.get_trust_assessment(key)
+            self.assertFalse(trust["criteria"]["apk_signer_continuity"])
+            self.assertEqual(trust["decision"], "BLOCK")
+            self.assertIs(diff["same_package"], True)
+            self.assertEqual(diff["permissions_added"], ["WRITE"])
+            self.assertEqual(diff["permissions_removed"], ["READ"])
+            (self.directory/"new.APK").write_bytes(new)
+            bundle = gh_bundle.offline(self.agent, key, self.directory)
+            self.assertEqual(bundle["coverage"]["signatures_verified"], 1)
+            self.assertEqual(bundle["coverage"]["packages_inspected"], 1)
+            self.assertEqual(gh_bundle.incomplete_checks(bundle), [])
+        with patch.object(gh_bundle, "android_tool", return_value=None):
+            diff = self.agent.compare_releases(key, "old.apk", "new.APK")["apk"]
+            self.assertEqual(self.agent.get_trust_assessment(key)["decision"], "BLOCK")
+            self.assertIsNone(diff["same_signers"])
+            self.assertIsNone(diff["permissions_added"])
+            bundle = gh_bundle.offline(self.agent, key, self.directory)
+            self.assertEqual(gh_bundle.incomplete_checks(bundle), ["apk_signature"])
+            self.assertEqual(bundle["coverage"]["signatures_verified"], 0)
+
+    def test_android_manifest_and_scope_diff(self):
+        def apk(extra):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                archive.writestr("classes.dex", b"dex")
+                if extra:
+                    archive.writestr("classes2.dex", b"dex")
+                    archive.writestr("META-INF/xposed/scope.list", "# ignored\napp.example\napp.example\n")
+            return buf.getvalue()
+
+        def output(args, limit):
+            if args[2] == "permissions":
+                return b"package: org.example\n"
+            tree = """E: manifest
+  E: uses-sdk
+    A: android:minSdkVersion(0x0101020c)=(type 0x10)0x1b
+    A: android:targetSdkVersion(0x01010270)=(type 0x10)0x24
+  E: application
+    A: android:allowBackup(0x01010280)=(type 0x12)0x0
+    A: android:debuggable(0x0101000f)=(type 0x12)0x0
+"""
+            if args[3].endswith("target.apk"):
+                tree = tree.replace("0x1b", "0x1d").replace("0x12)0x0", "0x12)0xffffffff")
+                tree += """    E: activity-alias
+      A: android:name(0x01010003)="org.example.Entry"
+      A: android:exported(0x01010010)=(type 0x12)0xffffffff
+      E: intent-filter
+        E: action
+          A: android:name(0x01010003)="nested"
+"""
+            return tree.encode()
+
+        with patch.object(gh_bundle, "android_tool", side_effect=lambda n: n if n == "aapt" else None), \
+                patch.object(gh_bundle, "bounded", side_effect=output):
+            result = gh_bundle.compare_apks(apk(False), apk(True))
+        self.assertEqual(result["xposed_scope_added"], ["app.example"])
+        self.assertEqual(result["dex_files_added"], ["classes2.dex"])
+        self.assertEqual(result["manifest_changes"]["min_sdk"], {"before":27, "after":29})
+        self.assertNotIn("target_sdk", result["manifest_changes"])
+        for flag in ("allow_backup", "debuggable"):
+            self.assertEqual(result["manifest_changes"][flag], {"before":False, "after":True})
+        component, = result["component_changes"]
+        self.assertEqual(component["component"], "activity-alias:org.example.Entry")
+        self.assertIs(component["after"]["exported"], True)
+
+    def test_apk_trust_requires_comparison_for_known_baseline(self):
+        assets = [dict(id=2, name="new.apk", size=1)]
+        key = self.agent.db.save(dict(self.report, assets=assets, base_assets={"old.apk":"sha256:"+"a"*64}),
+                                 self.raw)["audit_id"]
+        bundle = dict(assets={"new.apk":dict(apk_signature="verified", digest="verified")},
+                      coverage=dict(digest_checked=1))
+        self.agent._save_checks(key, "bundle", {"latest":bundle})
+        self.assertFalse(self.agent.get_trust_assessment(key)["criteria"]["release_integrity"])
+        pair = dict(target_asset="new.apk", same_signers=True, same_package=True)
+        self.agent._save_checks(key, "apk_pairs", {"pair":pair})
+        self.assertTrue(self.agent.get_trust_assessment(key)["criteria"]["release_integrity"])
+        self.agent._save_checks(key, "apk_pairs", {"pair":dict(pair, same_signers=None)})
+        self.assertFalse(self.agent.get_trust_assessment(key)["criteria"]["release_integrity"])
+
+    def test_apk_invalid_signature_is_not_trusted(self):
+        with patch.object(gh_bundle, "android_tool", return_value="apksigner"), \
+                patch.object(gh_bundle, "bounded", side_effect=ValueError("package parser failed")):
+            row = gh_bundle.apk_metadata(Path("test.apk"), permissions=False)
+        self.assertEqual(row, {"apk_signature": "not-verified"})
+        self.assertEqual(gh_bundle.incomplete_checks({"assets": {"test.apk": row}}), ["apk_signature"])
 
     def test_offline_bundle(self):
         digest = hashlib.sha256(b"abc").hexdigest()

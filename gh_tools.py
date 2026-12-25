@@ -43,6 +43,7 @@ COMMON = {
     "limitations": "Up to 50 coverage gaps or uncertainties, each 1–1024 characters.",
     "tested_scenarios": "Up to 50 checks actually performed, each 1–1024 characters.",
     "ranges": "1–12 objects with path, start_line and end_line (inclusive, 1-based, max 500 lines each). Optional side, offset and limit.",
+    "cross_file": "Look for Java and Kotlin caller candidates in changed files using cached Git or saved patches. Requires include_callers=true.",
     "include_callers": "Include possible callers matched by name in the same file.",
     "symbol": "Exact qualified or short function name. Empty selects all changed functions.",
     "include_source": "Include function bodies as well as coordinates and change metadata.",

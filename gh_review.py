@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import gh_jvm
 import hashlib
 import importlib
 import unicodedata
@@ -164,7 +165,40 @@ def _movements(changed, scopes):
     return pairs
 
 
-def behavior(raw, path=""):
+_LOCALE = re.compile(r"(?:^|/)(?:lang|locales?|i18n|translations)/[^/]+\.json$", re.I)
+_CANVAS = re.compile(r"(?:[\w$]+\.)*\w*canvas\.(?:restore\(\s*\)|restoreToCount\(\s*[\w$.]+\s*\));(?:\s*//.*)?$", re.I)
+
+
+def _rollback(text, path):
+    if not ROLLBACK.search(text):
+        return False
+    if path.endswith((".java", ".kt")) and _CANVAS.fullmatch(text):
+        return False
+    return not (_LOCALE.search(path) and re.fullmatch(r'"(?:[^"\\]|\\.)*"\s*:\s*"(?:[^"\\]|\\.)*",?', text))
+
+
+class MoveIndex:
+    """Only pair unique, exact statements across files. The original warning remains."""
+    def __init__(self):
+        self.by_text = {}
+        self.removed = {}
+
+    def record(self, path, kind, number, text):
+        if len(text) > 2048 or "(" not in text or not (CHECK.search(text) or _rollback(text, path)):
+            return
+        key = (kind, text)
+        self.by_text[key] = None if key in self.by_text else (path, number)
+        if kind == "removed":
+            self.removed[path, number] = text
+
+    def candidate(self, path, number):
+        text = self.removed.get((path, number))
+        target = self.by_text.get(("added", text))
+        if target and target[0] != path and self.by_text.get(("removed", text)):
+            return dict(file=target[0], line=target[1])
+
+
+def behavior(raw, path="", move_index=None):
     python = path.endswith((".py", ".pyi"))
     changed = {"added": [], "removed": []}
     scopes = {"added": {}, "removed": {}}
@@ -187,6 +221,8 @@ def behavior(raw, path=""):
         text = text.strip()
         if kind in changed and text and not text.startswith(("#", "//", "/*")):
             changed[kind].append((old or new, text))
+            if move_index is not None:
+                move_index.record(path, kind, old or new, text)
     finish_hunk()
     moves = _movements(changed, scopes)
     targets = {target for target, _ in moves.values()}
@@ -202,8 +238,9 @@ def behavior(raw, path=""):
                 continue
             if kind == "removed" and number in moves:
                 target, scope_changed = moves[number]
-                for pattern, category in ((CHECK, "security-check-moved"), (ROLLBACK, "rollback-moved")):
-                    if pattern.search(text):
+                for matched, category in ((CHECK.search(text), "security-check-moved"),
+                                          (_rollback(text, path), "rollback-moved")):
+                    if matched:
                         severity = "HIGH" if scope_changed else "MEDIUM"
                         signal(category, number, "removed", severity)
                         signal(category, target, "added", severity)
@@ -220,7 +257,7 @@ def behavior(raw, path=""):
             if kind == "removed":
                 if CHECK.search(text):
                     signal("security-check-removed", number, kind, "HIGH")
-                if ROLLBACK.search(text):
+                if _rollback(text, path):
                     signal("rollback-removed", number, kind, "HIGH")
             elif re.search(r"\b(?:verify|verify_ssl|check_hostname|require_auth)\s*[:=]\s*(?:false|0)\b", text, re.I):
                 signal("security-check-disabled", number, kind, "HIGH")
@@ -401,7 +438,7 @@ def patch_arguments(raw, path, stats=None):
                 return owner["_arguments"]
             stats["unparsed_sides"] += 1
             return {}
-        stats["parsed_sides"] += 1
+        stats["partial_sides" if owner.get("_partial") else "parsed_sides"] += 1
         return owner.get("_arguments", {})
 
     old, new = [], []
@@ -453,22 +490,29 @@ def python_functions(source):
 
 GRAMMARS = {".js": ("javascript", "language"), ".jsx": ("javascript", "language"),
             ".ts": ("typescript", "language_typescript"), ".tsx": ("typescript", "language_tsx"),
-            ".go": ("go", "language")}
+            ".go": ("go", "language"), ".java": ("java", "language"),
+            ".kt": ("kotlin", "language"), ".kts": ("kotlin", "language")}
 
 
-def tree_functions(source, suffix, all_calls=None):
+def parse_tree(source, suffix):
     from tree_sitter import Language, Parser
     grammar, factory = GRAMMARS[suffix]
     language = getattr(importlib.import_module("tree_sitter_" + grammar), factory)()
-    root = Parser(Language(language)).parse(source.encode()).root_node
-    if root.has_error:
+    return Parser(Language(language)).parse(source.encode()).root_node
+
+
+def tree_functions(source, suffix, all_calls=None):
+    root = parse_tree(source, suffix)
+    if root.has_error and (suffix not in gh_jvm.SUFFIXES or all_calls is None):
         raise ValueError("Incomplete syntax tree")
+    if root.has_error:
+        all_calls["_partial"] = True
     stack = [(root, "", None)]
     rows = []
     while stack:
         node, prefix, owner = stack.pop()
-        if node.type in ("class_declaration", "function_declaration", "method_declaration",
-                         "method_definition", "arrow_function", "function_expression", "generator_function_declaration"):
+        if node.type in gh_jvm.OWNERS or node.type in (
+                "method_definition", "arrow_function", "function_expression", "generator_function_declaration"):
             name = node.child_by_field_name("name")
             start = node
             if not name and node.parent.type == "variable_declarator":
@@ -481,20 +525,41 @@ def tree_functions(source, suffix, all_calls=None):
                     if parts:
                         prefix += parts[-1] + "."
                 prefix += name.text.decode() + "."
-                if node.type != "class_declaration":
+                if node.type not in gh_jvm.TYPES:
                     owner = dict(name=prefix[:-1], start=start.start_point.row + 1,
                                  end=node.end_point.row + 1, calls=[])
+                    if suffix in gh_jvm.SUFFIXES:
+                        owner["arity"] = gh_jvm.arity(node)
                     rows.append(owner)
-        elif node.type == "call_expression" and (owner is not None or all_calls is not None):
+        elif node.type in ("call_expression", "method_invocation", "object_creation_expression") and (
+                owner is not None or all_calls is not None):
+            if node.has_error:
+                stack.extend((child, prefix, owner) for child in reversed(node.named_children))
+                continue
             func = node.child_by_field_name("function")
-            if func and func.type in ("identifier", "member_expression", "selector_expression"):
-                callee = func.text.decode()
+            args = node.child_by_field_name("arguments")
+            if suffix in gh_jvm.KOTLIN:
+                func, args = gh_jvm.kotlin_call(node)
+            elif node.type == "method_invocation":
+                func = node.child_by_field_name("name")
+            elif node.type == "object_creation_expression":
+                func = node.child_by_field_name("type")
+            if func and func.type in ("identifier", "member_expression", "selector_expression",
+                                     "type_identifier", "scoped_type_identifier", "generic_type", "navigation_expression"):
+                callee = func.text.decode().replace("?.", ".")
+                if func.type == "navigation_expression" and not re.fullmatch(r"[\w$.]+", callee):
+                    callee = func.named_children[-1].text.decode()
+                receiver = node.child_by_field_name("object")
+                if receiver and receiver.type in ("identifier", "this", "super", "field_access"):
+                    callee = receiver.text.decode() + "." + callee
                 if owner is not None:
                     owner["calls"].append(callee.split(".")[-1])
-                args = node.child_by_field_name("arguments")
+                    if suffix in gh_jvm.SUFFIXES and args:
+                        owner.setdefault("_call_sites", []).append((callee, sum(
+                            not a.type.endswith("comment") for a in args.named_children)))
                 if args and re.fullmatch(r"[\w$.]+", callee):
                     _argument_record(all_calls if all_calls is not None else owner, callee,
-                                     [a.text.decode() for a in args.named_children], node.start_point.row + 1)
+                                     [a.text.decode() for a in args.named_children if not a.type.endswith("comment")], node.start_point.row + 1)
         stack.extend((child, prefix, owner) for child in reversed(node.named_children))
     return rows
 
@@ -519,6 +584,15 @@ def functions(path, source):
         result[key] = row
         for call in row["calls"]:
             callers[call].add(key)
-    for row in rows:
-        row["callers"] = sorted(callers[row["name"].split(".")[-1]])
+    if suffix in gh_jvm.SUFFIXES:
+        sites = defaultdict(set)
+        for key, row in result.items():
+            for callee, size in row.pop("_call_sites", []):
+                sites[callee.split(".")[-1]].add((key, size))
+        for row in rows:
+            row["callers"] = sorted({key for key, size in sites[row["name"].split(".")[-1]]
+                                     if row["arity"] is None or size == row["arity"]})
+    else:
+        for row in rows:
+            row["callers"] = sorted(callers[row["name"].split(".")[-1]])
     return result

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import gh_audit as core
 import gh_review
 import gh_dependencies
+import gh_gradle
 import gh_bundle
 import gh_tools
 
@@ -290,13 +291,13 @@ class Inventory:
 
     def audit_dependencies(self, audit_id: str, query_osv: bool = False, offset: int = 0,
                            limit: int = 50, refresh: bool = False) -> dict[str, Any]:
-        """Inventory dependencies at the pinned revision and cache results locally. May fetch GitHub files. Only query_osv=true sends package names and versions to OSV."""
+        """Inventory locks and static Gradle declarations at pinned revisions. Check coverage.partial. May fetch GitHub files. Only query_osv=true sends package names and versions to OSV."""
         page([], offset, limit)
         if type(query_osv) is not bool or type(refresh) is not bool:
             raise ValueError("Expected boolean query_osv and refresh")
         report = self._report(audit_id)
         data = self._checks(audit_id, "deps").get("latest")
-        if refresh or not data or (query_osv and not data["osv_requested"]):
+        if refresh or not data or data.get("inventory_version") != gh_dependencies.INVENTORY_VERSION or (query_osv and not data["osv_requested"]):
             data = gh_dependencies.analyze(self, report, query_osv)
             self._save_checks(audit_id, "deps", {"latest": data})
         rows = data.pop("packages")
@@ -343,8 +344,16 @@ class Inventory:
         if coverage["source_review_coverage"]["remaining"]:
             limits.append("source review pending")
         trust = self.get_trust_assessment(audit_id, limit=5)
+        if any(pair["same_signers"] is False for pair in trust["apk_comparisons"]):
+            limits.append("APK signer changed")
+        elif trust["criteria"].get("apk_signer_continuity") is False:
+            limits.append("APK signer comparison pending")
+        if trust["criteria"].get("apk_package_match") is False:
+            limits.append("APK package changed")
         if trust["criteria"]["no_known_advisories"] is None or deps.get("coverage", {}).get("partial"):
             limits.append("dependency review incomplete")
+        if deps and deps.get("gradle_manifests"):
+            limits.append("Gradle declarations are static estimates, transitive resolution not performed")
         if not deps or not deps["coverage"]["lockfiles"]:
             limits.append("no target lockfiles parsed")
         if summary["assets"] and not release:
@@ -359,6 +368,9 @@ class Inventory:
             if release["coverage"]["digest_checked"] != summary["assets"]:
                 limits.append("missing or failed asset digests")
             limits.extend("unverified " + kind for kind in gh_bundle.incomplete_checks(release))
+            if any(row.get("apk_files_error") or row.get("apk_details_error") or
+                   row.get("apk_manifest") in ("error", "tool-unavailable") for row in release["assets"].values()):
+                limits.append("incomplete APK metadata")
             if not release["coverage"]["attestations_verified"]:
                 limits.append("no verified attestations")
             if any(r.get("inspection") in ("incomplete", "partial") for r in release["assets"].values()):

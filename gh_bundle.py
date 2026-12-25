@@ -4,10 +4,13 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -18,10 +21,11 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 import gh_audit as core
+import gh_axml
 
 MIB = 1024**2
 MAX = 100 * MIB
-PACKAGES = (".zip", ".tar.gz", ".tgz", ".tar", ".deb", ".rpm", ".appimage", ".exe", ".msi")
+PACKAGES = (".apk", ".zip", ".tar.gz", ".tgz", ".tar", ".deb", ".rpm", ".appimage", ".exe", ".msi")
 
 
 def check_signature(public, signature, data, name):
@@ -78,6 +82,171 @@ def bounded(args, limit):
             timer.cancel()
 
 
+def android_sdk_roots():
+    for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk = os.environ.get(variable)
+        if sdk and Path(sdk).is_absolute():
+            yield Path(sdk)
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return
+    if sys.platform == "darwin":
+        yield home / "Library" / "Android" / "sdk"
+    elif sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not local.is_absolute():
+            local = home / "AppData" / "Local"
+        yield local / "Android" / "Sdk"
+    elif sys.platform.startswith("linux"):
+        yield home / "Android" / "Sdk"
+
+
+def android_tool(name):
+    """Use PATH or the newest installed stable Android SDK Build Tools."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for sdk in dict.fromkeys(android_sdk_roots()):
+        try:
+            versions = [p for p in (sdk / "build-tools").glob("*")
+                        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", p.name)]
+        except OSError:
+            continue
+        for version in sorted(versions, key=lambda p: tuple(map(int, p.name.split("."))), reverse=True):
+            found = shutil.which(str(version / name))
+            if found:
+                return found
+    return None
+
+
+def android_capabilities():
+    tools = {name: bool(android_tool(name)) for name in ("apksigner", "aapt")}
+    tools["pyaxmlparser"] = importlib.util.find_spec("pyaxmlparser") is not None
+    return tools
+
+
+def apk_files(path):
+    """Inspect root DEX names and the recommended LSPosed scope, without extracting any files."""
+    with zipfile.ZipFile(path) as archive:
+        dex = []
+        scopes = []
+        for entry in archive.infolist():
+            if re.fullmatch(r"classes(?:[0-9]+)?\.dex", entry.filename):
+                dex.append(entry.filename)
+            if entry.filename == "META-INF/xposed/scope.list":
+                scopes.append(entry)
+        if len(scopes) > 1 or len(dex) > 4096 or len(set(dex)) != len(dex):
+            raise ValueError("Ambiguous APK entries")
+        packages = set()
+        if scopes:
+            if scopes[0].file_size > 65536:
+                raise ValueError("Oversized Xposed scope")
+            with archive.open(scopes[0]) as stream:
+                raw = stream.read(65537)
+            if len(raw) != scopes[0].file_size:
+                raise ValueError("Inconsistent scope size")
+            for line in raw.decode("utf-8-sig").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    packages.add(line)
+    return dict(dex_count=len(dex), dex_files=sorted(dex), xposed_scope=sorted(packages),
+                xposed_scope_present=bool(scopes))
+
+
+def apk_metadata(path, signatures=True, permissions=True):
+    """Read APK metadata without installation. A valid signature alone does not identify a publisher."""
+    result = {}
+    if signatures:
+        signer = android_tool("apksigner")
+        result["apk_signature"] = "tool-unavailable"
+        if signer:
+            try:
+                output = bounded([signer, "verify", "--verbose", "--print-certs", str(path)], MIB).decode()
+                certs = re.findall(r"(?m)^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$", output)
+                count = re.search(r"(?m)^Number of signers: (\d+)\r?$", output)
+                if not certs or not count or len(certs) != int(count[1]):
+                    raise ValueError("Incomplete certificate list")
+                result.update(apk_signature="verified", signer_sha256=sorted(c.lower() for c in certs))
+            except ValueError:
+                result["apk_signature"] = "not-verified"
+            except (OSError, subprocess.SubprocessError):
+                result["apk_signature"] = "error"
+    if permissions:
+        try:
+            result.update(apk_files(path))
+        except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, EOFError):
+            result["apk_files_error"] = True
+        aapt = android_tool("aapt")
+        result["apk_manifest"] = "tool-unavailable"
+        if aapt:
+            result["apk_manifest_source"] = "aapt"
+            try:
+                output = bounded([aapt, "dump", "permissions", str(path)], MIB).decode()
+                package = re.search(r"(?m)^package: ([\w.]+)\r?$", output)
+                if not package:
+                    raise ValueError("Missing APK package name")
+                names = set()
+                for line in output.splitlines():
+                    if line.startswith("uses-permission"):
+                        match = re.match(r"uses-permission(?:-sdk-?\d+)?: name='([^']+)'", line)
+                        if not match:
+                            raise ValueError("Unsupported permission entry")
+                        names.add(match[1])
+                result.update(apk_manifest="read", package=package[1], permissions=sorted(names))
+            except (ValueError, OSError, subprocess.SubprocessError):
+                result["apk_manifest"] = "error"
+            try:
+                tree = bounded([aapt, "dump", "xmltree", str(path), "AndroidManifest.xml"], 4*MIB)
+                result["android_manifest"] = gh_axml.xmltree_details(tree.decode())
+            except (ValueError, OSError, subprocess.SubprocessError):
+                result["apk_details_error"] = True
+        elif importlib.util.find_spec("pyaxmlparser") is not None:
+            result["apk_manifest_source"] = "pyaxmlparser"
+            worker = Path(__file__).with_name("gh_axml.py")
+            try:
+                output = bounded([sys.executable, "-I", str(worker), str(path)], MIB)
+                manifest = json.loads(output)
+                result.update(apk_manifest="read", package=manifest["package"],
+                              permissions=manifest["permissions"], android_manifest=manifest["manifest"])
+            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+                result["apk_manifest"] = "error"
+    return result
+
+
+def compare_apks(old, new):
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = Path(tmp) / "base.apk", Path(tmp) / "target.apk"
+        left.write_bytes(old)
+        right.write_bytes(new)
+        before, after = apk_metadata(left), apk_metadata(right)
+
+    def matches(key):
+        return before[key] == after[key] if key in before and key in after else None
+
+    diff = dict(before=before, after=after, same_signers=matches("signer_sha256"),
+                same_package=matches("package"), permissions_added=None, permissions_removed=None)
+    if "permissions" in before and "permissions" in after:
+        a, b = set(before["permissions"]), set(after["permissions"])
+        diff.update(permissions_added=sorted(b-a), permissions_removed=sorted(a-b))
+    for field in ("dex_files", "xposed_scope"):
+        available = field in before and field in after
+        for direction, first, second in (("added", after, before), ("removed", before, after)):
+            diff[field + "_" + direction] = sorted(set(first[field]) - set(second[field])) if available else None
+    diff["manifest_changes"] = None
+    diff["component_changes"] = None
+    if "android_manifest" in before and "android_manifest" in after:
+        base, target = before["android_manifest"], after["android_manifest"]
+        diff["manifest_changes"] = {key: {"before": base[key], "after": target[key]}
+                                    for key in base if key != "components" and base[key] != target[key]}
+        left_components, right_components = base["components"], target["components"]
+        diff["component_changes"] = [
+            dict(component=key, before=left_components.get(key), after=right_components.get(key))
+            for key in sorted(left_components.keys() | right_components.keys())
+            if left_components.get(key) != right_components.get(key)]
+    return diff
+
+
 def members(path):
     """Call each loader before advancing. Streaming TAR readers cannot seek backwards."""
     name = path.name.lower()
@@ -89,7 +258,7 @@ def members(path):
                 for f in t:
                     if f.isfile():
                         yield prefix+f.name.removeprefix("./"), f.size, lambda t=t, f=f: t.extractfile(f).read(f.size+1)
-    elif name.endswith(".zip"):
+    elif name.endswith((".zip", ".apk")):
         with zipfile.ZipFile(path) as z:
             for f in z.infolist():
                 if not f.is_dir():
@@ -217,6 +386,7 @@ def incomplete_checks(release):
     for name, row in release.get("assets", {}).items():
         required = {
             "attestation": release.get("attestations_requested") and needs_attestation(name),
+            "apk_signature": release.get("signatures_requested") and name.lower().endswith(".apk"),
             "authenticode": release.get("signatures_requested") and needs_authenticode(name),
             "codesign": False,  # Only available when inspection discovers an app bundle.
         }
@@ -324,6 +494,8 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                                          else "mixed-results")
                 if needs_authenticode(name):
                     item["authenticode"] = run_check(["osslsigncode","verify","-in",str(path)])
+            if lower.endswith(".apk"):
+                item.update(apk_metadata(path, signatures, inspect_installers or compare))
             if attestations and needs_attestation(name):
                 item["attestation"] = run_check(["gh","attestation","verify",str(path),"-R",repo,
                                                   "--source-digest",sha,"--format","json"])
@@ -348,7 +520,8 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                 signatures_requested=signatures, assets=results, comparisons=comparisons[:100], warnings=warnings,
                 comparison_count=len(comparisons), coverage=dict(
                     digest_checked=sum(r.get("digest")=="verified" for r in results.values()),
-                    signatures_verified=sum(r.get("signature","").startswith("verified") for r in results.values()),
+                    signatures_verified=sum(r.get("signature","").startswith("verified") or
+                                            r.get("apk_signature") == "verified" for r in results.values()),
                     attestations_verified=sum(r.get("attestation")=="verified" for r in results.values()),
                     packages_inspected=sum(bool(r.get("entries")) for r in results.values())))
 

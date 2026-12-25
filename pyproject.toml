@@ -17,7 +17,8 @@ dependencies = ["mcp==1.30.0", "regex==2026.12.19"]
 
 [project.optional-dependencies]
 audit = ["cryptography>=43"]
-parsers = ["tree-sitter==0.27.0", "tree-sitter-go==0.25.0", "tree-sitter-javascript==0.25.0", "tree-sitter-typescript==0.23.2"]
+apk = ["pyaxmlparser==0.3.31"]
+parsers = ["tree-sitter-kotlin==1.1.0", "tree-sitter-java==0.23.5", "tree-sitter==0.27.0", "tree-sitter-go==0.25.0", "tree-sitter-javascript==0.25.0", "tree-sitter-typescript==0.23.2"]
 
 [project.urls]
 Homepage = "https://romk-a.github.io/gh-audit/"
@@ -30,5 +31,5 @@ gh-audit-mcp = "gh_launch:main"
 
 [tool.setuptools]
 include-package-data = false
-py-modules = ["gh_agent", "gh_analysis", "gh_audit", "gh_bundle", "gh_dependencies", "gh_evidence",
-              "gh_inventory", "gh_journal", "gh_launch", "gh_management", "gh_rebuild", "gh_review", "gh_tools", "gh_watch"]
+py-modules = ["gh_agent", "gh_analysis", "gh_audit", "gh_axml", "gh_bundle", "gh_dependencies", "gh_evidence",
+              "gh_gradle", "gh_inventory", "gh_jvm", "gh_journal", "gh_launch", "gh_management", "gh_rebuild", "gh_review", "gh_tools", "gh_watch"]

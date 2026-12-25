@@ -135,9 +135,13 @@ The optional [agent skill](https://github.com/Romk-a/gh-audit/blob/main/skills/g
 | Inspect code | `get_diffs`, `get_file_diff`, `search_files`, `get_file_lines`, `get_file_content` |
 | Check authors and assets | `get_commits`, `get_contributors`, `get_assets`, `compare_releases`, `verify_release` |
 
+Local Git reports `signature_status="unverified"` with `verification_reason="signature_present"` when Git returns `N` despite a signature header. This can happen when SSH verification lacks an allowed signers file. Recheck old audits to refresh these results.
+
+For Android releases, `compare_releases` compares two APKs, including signer fingerprints, package names and requested permissions. `verify_release_bundle` checks APK signatures and inventories files. The tool automatically checks `PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the standard Android SDK location on Linux, macOS and Windows. Without `aapt`, install the optional APK extra from the checkout with `python -m pip install '.[apk]'` for manifest comparisons. Signature checks still require `apksigner`. Check `get_capabilities.release_tools` for `apksigner`, `aapt` and `pyaxmlparser`. A null comparison means evidence was unavailable.
+
 Keep the same `audit_id` throughout a review. Use `format="compact"` for routine work or `"minimal"` for high-severity triage. Check `overview.truncated` before drawing conclusions. Search covers saved snapshot text or stored patches. For missing lines, `get_file_content` requests the file at the pinned SHA from GitHub.
 
-Omit `limit` on `get_diffs` for adaptive pages up to 24,000 characters. With `line_numbers=true` each source line starts with base:target. Keep filters and numbering unchanged when following cursors. Use `get_file_ranges` for up to 12 ranges. The [review guide](https://github.com/Romk-a/gh-audit/blob/main/docs/review.md) covers function filters, parser setup, test references, and the issue lifecycle.
+Install `requirements-parsers.txt` for Java, Kotlin, JS, TS and Go. For JVM code, `get_changed_functions(cross_file=true)` finds possible callers in other changed files. `audit_dependencies` separates static Gradle declarations from locked Maven versions. Use `get_diffs(compact=true)` on large reviews for page-local file lists and aggregate skip reasons. Omit `limit` on `get_diffs` for adaptive pages up to 24,000 characters. With `line_numbers=true` each source line starts with base:target. Keep filters and numbering unchanged when following cursors. Use `get_file_ranges` for up to 12 ranges. The [review guide](https://github.com/Romk-a/gh-audit/blob/main/docs/review.md) covers function filters, parser setup, test references, and the issue lifecycle.
 
 By default, the server can write review history and Git caches but cannot edit project configuration. Two independent flags enable additional tools.
 

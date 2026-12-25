@@ -238,7 +238,10 @@ class Evidence:
         applicable = [name for name in names if gh_bundle.needs_attestation(name)]
         mismatch = bool(self._checks(audit_id, "hash_conflicts")) or any(
             row.get("failure") == "mismatch" or row.get("manifest") == "mismatch" for row in assets.values())
-        block |= mismatch
+        apk_targets = {name for name in names if name.lower().endswith(".apk")}
+        pairs = list(self._checks(audit_id, "apk_pairs").values())
+        changed_signers = any(pair["same_signers"] is False for pair in pairs)
+        block |= mismatch or changed_signers
         rebuilds = self._checks(audit_id, "rebuild")
         status = advisory_status(self._checks(audit_id, "deps").get("latest", {}))
         checks = dict(no_known_advisories={"clear": True, "affected": False}.get(status),
@@ -251,6 +254,15 @@ class Evidence:
                           names == assets.keys() and release.get("coverage", {}).get("digest_checked") == len(r["assets"])
                           and all(row.get("digest") == "verified" for row in assets.values())
                           and not release.get("warnings") and not gh_bundle.incomplete_checks(release))))
+        if apk_targets:
+            checks["apk_signatures"] = all(assets.get(name, {}).get("apk_signature") == "verified"
+                                           for name in apk_targets)
+            if pairs or any(name.lower().endswith(".apk") for name in (r.get("base_assets") or {})):
+                compared = {pair["target_asset"] for pair in pairs if pair["same_signers"] is True}
+                checks["apk_signer_continuity"] = not changed_signers and apk_targets <= compared
+                if any(pair["same_package"] is False for pair in pairs):
+                    checks["apk_package_match"] = False
+            checks["release_integrity"] &= all(value for key, value in checks.items() if key.startswith("apk_"))
         if profile == "strict":
             coverage = self.get_review_coverage(audit_id)
             commits = r["commits"]
@@ -262,7 +274,7 @@ class Evidence:
                           attestations=not names or (
                               bool(release.get("tag_rechecked") and release.get("attestations_requested") and applicable)
                               and all(assets.get(name, {}).get("attestation") == "verified" for name in applicable)))
-        return dict(profile=profile, criteria=checks, advisory_status=status,
+        return dict(profile=profile, criteria=checks, advisory_status=status, apk_comparisons=pairs,
                     decision="BLOCK" if block else "PASS" if all(checks.values()) else "REVIEW",
                     **gh_inventory.page(rows, offset, limit))
 

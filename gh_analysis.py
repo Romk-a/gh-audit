@@ -6,6 +6,7 @@ import re
 import statistics
 from collections import Counter, defaultdict
 
+import gh_bundle
 from gh_audit import LocalGitCache, inspect_archive_entries
 
 BUILD = re.compile(
@@ -65,7 +66,7 @@ def contributors(cache: LocalGitCache, repo: str, sha: str, sample: int) -> dict
 def compare_archives(old: bytes, old_name: str, new: bytes, new_name: str) -> dict:
     """Compare raw blobs and link targets without extracting either archive to disk."""
     def index(data, name):
-        if not name.lower().endswith(ARCHIVES) or len(data) > MAX_ARCHIVE:
+        if not name.lower().endswith(ARCHIVES + (".apk",)) or len(data) > MAX_ARCHIVE:
             raise ValueError("Unsupported archive or compressed size above 50 MiB")
         info = inspect_archive_entries(data, name)
         if info["oversized"] or info["duplicate_paths"] or len(info["blobs"]) != len(info["paths"]):
@@ -90,5 +91,8 @@ def compare_archives(old: bytes, old_name: str, new: bytes, new_name: str) -> di
                 change[label] = item[1]
         changes.append(change)
     changes.sort(key=lambda c: (not c["build"], "new_link" not in c, c["path"]))
-    return {"before": before, "after": after, "counts": dict(Counter(c["status"] for c in changes)),
+    apk = {}
+    if old_name.lower().endswith(".apk") and new_name.lower().endswith(".apk"):
+        apk["apk"] = gh_bundle.compare_apks(old, new)
+    return {**apk, "before": before, "after": after, "counts": dict(Counter(c["status"] for c in changes)),
             "changes": changes}

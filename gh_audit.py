@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import gh_review
+import gh_gradle
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "projects.json"
@@ -184,6 +185,9 @@ HIGH_RISK_FILE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\.(sh|bash|zsh|ps1|bat|cmd)$", re.IGNORECASE), "Shell/script file modified"),
 ]
 
+MEDIA_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4",
+}
 BINARY_EXTENSIONS = {
     ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".wasm", ".bin",
     ".jar", ".aar", ".dex", ".class", ".apk", ".pyc", ".pyd", ".node",
@@ -357,7 +361,7 @@ DOC_ONLY_PATH_RE = re.compile(
 
 
 def is_lockfile(filename: str) -> bool:
-    return Path(filename).name in LOCKFILE_NAMES
+    return Path(filename).name in LOCKFILE_NAMES or gh_gradle.is_lock(filename)
 
 
 def is_doc_or_test_path(filename: str) -> bool:
@@ -368,7 +372,7 @@ def classify_file_kind(filename: str) -> str:
     """Classify a repository path into lockfile, build, doc, test, or code."""
     if is_lockfile(filename):
         return "lockfile"
-    if any(p.search(filename) for p, _ in HIGH_RISK_FILE_PATTERNS):
+    if gh_gradle.is_manifest(filename) or any(p.search(filename) for p, _ in HIGH_RISK_FILE_PATTERNS):
         return "build"
     if DOC_ONLY_PATH_RE.search(filename):
         return "doc"
@@ -426,7 +430,7 @@ def summarize_lockfile_patch(filename: str, patch: str, max_items: int = 40) -> 
     for line in added_lines:
         if any(tok in line for tok in ("resolved", "git+", "ssh://", "http://", "https://", "tarball", "integrity")) and "integrity" not in line:
             item = line[:160]
-        elif filename.endswith("go.sum") and line:
+        elif (filename.endswith("go.sum") or gh_gradle.is_lock(filename)) and line:
             item = line[:160]
         elif line.startswith('"node_modules/') or line.startswith('name = "'):
             item = line[:160]
@@ -698,7 +702,8 @@ _GIT_SIGNATURE_REASONS = {
 _INVALID_SIGNATURES = {"invalid", "malformed_signature", "expired_key", "expired_signature",
                        "revoked_key", "not_signing_key", "bad_email"}
 _UNVERIFIED_SIGNATURES = {"unknown_key", "unverified_email", "no_user", "unknown_signature_type",
-                          "gpgverify_error", "gpgverify_unavailable", "unknown_trust", "verification_error"}
+                          "gpgverify_error", "gpgverify_unavailable", "unknown_trust", "verification_error",
+                          "signature_present"}
 
 
 def _origin(cm, trusted):
@@ -804,6 +809,7 @@ def analyze_compare_payload(
             )
         )
 
+    moves = gh_review.MoveIndex()
     for f in compare_data.get("files", []):
         filename = f.get("filename", "")
         status = f.get("status", "modified")
@@ -817,11 +823,16 @@ def analyze_compare_payload(
         _scan_code_lines(filename, iter_added_lines(patch), findings, seen_urls, seen_ips, seen_doc_urls, target_rows)
         if classify_file_kind(filename) in ("build", "code"):
             findings.extend(keychain_changes(filename, gh_review.lines(patch, False)))
-            for severity, category, number, change in gh_review.behavior(patch, filename):
+            for severity, category, number, change in gh_review.behavior(patch, filename, moves):
                 side = "base" if change == "removed" else "target"
                 findings.append(Finding(severity, category, filename, number,
                                         f"Review {change} line ({side}): {category}", side=side))
 
+    for hit in findings:
+        if hit.category in ("rollback-removed", "security-check-removed"):
+            target = moves.candidate(hit.file, hit.line_num)
+            if target:
+                hit.message += f"; possible move to {target['file']}:{target['line']}"
     return cap_repeated_findings(findings), list(seen_urls.keys()), list(seen_ips.keys()), list(seen_doc_urls.keys())
 
 
@@ -1254,6 +1265,20 @@ class LocalGitCache:
             raise GitHubError(f"git {' '.join(args[:3])} failed: {res.stderr.strip() or res.stdout.strip()}")
         return res.stdout
 
+    def cached_source(self, repo: str, sha: str, path: str) -> str | None:
+        """Read a small pinned source blob without fetching missing partial-clone objects."""
+        directory = self.repo_dir(repo)
+        if not directory.is_dir() or not re.fullmatch(r"[a-fA-F0-9]{40}", sha or ""):
+            return None
+        args = ["-C", str(directory), "--no-replace-objects", "-c", "protocol.allow=never", "cat-file"]
+        spec = sha + ":" + path
+        try:
+            if int(self._run_git(args + ["-s", spec], timeout=5)) <= 1_000_000:
+                return self._run_git(args + ["blob", spec], timeout=5)
+        except (ValueError, GitHubError):
+            pass
+        return None
+
     def ensure_repo(self, repo: str, shas: list[str] | None = None, remote_url: str | None = None) -> Path:
         rdir = self.repo_dir(repo)
         url = remote_url or f"{self.remote_base}/{repo}.git"
@@ -1278,6 +1303,50 @@ class LocalGitCache:
                     self._run_git(["-C", str(rdir), "fetch", "origin", sha])
         return rdir
 
+    def _local_commits(self, rdir: Path, revision: str) -> list[dict[str, Any]]:
+        log = ["-C", str(rdir), "log", "--no-show-signature", "--no-decorate", "-z"]
+        # NUL framing keeps author-controlled separators out of the verification field.
+        fields = self._run_git(log + ["--format=%H%x00%an%x00%ae%x00%G?%x00%s", revision]).split("\0")
+        if fields.pop() or len(fields) % 5:
+            raise GitHubError("Malformed local commit log")
+        # Git can return N for SSH signatures without an allowedSignersFile.
+        # Only inspect top-level headers, never message text or embedded mergetags.
+        headers = {}
+        if "N" in fields[3::5]:
+            raw = self._run_git(log + ["--pretty=raw", revision])
+            for record in raw.split("\0"):
+                if not record:
+                    continue
+                header = record.partition("\n\n")[0]
+                oid = header.partition("\n")[0].removeprefix("commit ")
+                headers[oid] = bool(re.search(r"(?m)^gpgsig(?:-sha256)? ", header))
+        commits: list[dict[str, Any]] = []
+        for offset in range(0, len(fields), 5):
+            sha, author_name, author_email, sig_flag, subject = fields[offset:offset+5]
+            reason = _GIT_SIGNATURE_REASONS.get(sig_flag, "unknown")
+            if sig_flag == "N":
+                if sha not in headers:
+                    reason = "verification_error"
+                elif headers[sha]:
+                    reason = "signature_present"
+            m_nr = NOREPLY_LOGIN_RE.match(author_email)
+            gh_login = m_nr.group(1) if m_nr else None
+            commits.append(
+                {
+                    "sha": sha,
+                    "author": {"login": gh_login or author_name},
+                    "_local_identity": True,
+                    "commit": {
+                        "message": subject,
+                        "author": {"name": author_name, "email": author_email},
+                        "verification": {"verified": sig_flag == "G",
+                                         "reason": reason},
+                    },
+                }
+            )
+
+        return commits
+
     def compare(self, repo: str, base_sha: str, head_sha: str, remote_url: str | None = None) -> dict[str, Any]:
         rdir = self.ensure_repo(repo, [base_sha, head_sha], remote_url=remote_url)
         git_bin = self._git_bin()
@@ -1291,33 +1360,7 @@ class LocalGitCache:
         )
         status_str = "ahead" if is_anc.returncode == 0 else "diverged"
 
-        # Commits in base..head (include %ae to extract GitHub noreply logins accurately)
-        log_out = self._run_git(
-            ["-C", str(rdir), "log", "--format=%H\x1f%an\x1f%ae\x1f%G?\x1f%s", f"{base_sha}..{head_sha}"]
-        )
-        commits: list[dict[str, Any]] = []
-        for row in log_out.splitlines():
-            if not row.strip():
-                continue
-            parts = row.split("\x1f", 4)
-            if len(parts) < 5:
-                continue
-            sha, author_name, author_email, sig_flag, subject = parts
-            m_nr = NOREPLY_LOGIN_RE.match(author_email)
-            gh_login = m_nr.group(1) if m_nr else None
-            commits.append(
-                {
-                    "sha": sha,
-                    "author": {"login": gh_login or author_name},
-                    "_local_identity": True,
-                    "commit": {
-                        "message": subject,
-                        "author": {"name": author_name, "email": author_email},
-                        "verification": {"verified": sig_flag == "G",
-                                         "reason": _GIT_SIGNATURE_REASONS.get(sig_flag, "unknown")},
-                    },
-                }
-            )
+        commits = self._local_commits(rdir, f"{base_sha}..{head_sha}")
 
         # File stats via NUL-delimited --name-status and --numstat (handles renames & Unicode safely)
         ns_out = self._run_git(["-C", str(rdir), "diff", "--name-status", "-M", "-z", base_sha, head_sha])
@@ -1573,7 +1616,7 @@ def inspect_archive_entries(raw_bytes: bytes, filename: str) -> dict[str, Any]:
         )
 
     lower = filename.lower()
-    if lower.endswith(".zip") or lower.endswith(".whl"):
+    if lower.endswith((".zip", ".whl", ".apk")):
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             for info in zf.infolist():
                 if info.is_dir():
@@ -2222,10 +2265,7 @@ BASELINE_PRIORITY_EXTS = {
     ".go", ".rs", ".c", ".cpp", ".h", ".hpp", ".rb", ".php", ".pl", ".lua",
     ".kt", ".kts", ".java", ".gradle", ".groovy", ".swift", ".cs", ".xml",
 }
-BASELINE_SKIP_EXTS = BINARY_EXTENSIONS | {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".pdf",
-    ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".lock",
-}
+BASELINE_SKIP_EXTS = BINARY_EXTENSIONS | MEDIA_EXTENSIONS | {".svg", ".pdf", ".lock"}
 
 
 def _baseline_file_priority(path: str) -> tuple[int, str]:
@@ -2606,7 +2646,7 @@ def audit_project(
                 len(api_files) >= 300
                 or any(
                     f.get("patch") is None
-                    and Path(f.get("filename", "")).suffix.lower() not in BINARY_EXTENSIONS
+                    and Path(f.get("filename", "")).suffix.lower() not in (BINARY_EXTENSIONS | MEDIA_EXTENSIONS)
                     and f.get("status") in ("added", "modified", "removed", "renamed")
                     for f in api_files
                 )
@@ -2674,7 +2714,7 @@ def audit_project(
 
         changed = compare_data.get("files", [])
         missing = [f for f in changed if f.get("patch") is None]
-        binary = sum(Path(f["filename"]).suffix.lower() in BINARY_EXTENSIONS for f in missing)
+        binary = sum(Path(f["filename"]).suffix.lower() in (BINARY_EXTENSIONS | MEDIA_EXTENSIONS) for f in missing)
         capped = result["diff_source"] == "github-api" and len(changed) >= 300
         result["coverage"] = dict(source=result["diff_source"], total_files=len(changed),
             scanned_files=len(changed)-len(missing), excluded_binary=binary, failed_files=len(missing)-binary,

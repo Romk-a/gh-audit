@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import gh_audit as core
+import gh_gradle
+
+INVENTORY_VERSION = 2
 
 MANIFESTS = {"package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt"}
 LOCKS = {"Cargo.lock", "uv.lock", "go.sum", "yarn.lock", "pnpm-lock.yaml", "package-lock.json"}
@@ -51,7 +54,10 @@ def package(eco, name, version, source="", digest="", scope="unknown", lifecycle
 
 
 def parse(name, text, *, skipped=None):
-    if name == "package-lock.json":
+    if gh_gradle.is_lock(name):
+        for module, version, configurations in gh_gradle.lock_entries(text, skipped if skipped is not None else []):
+            yield dict(package("Maven", module, version), evidence="locked", configurations=configurations)
+    elif name == "package-lock.json":
         root = json.loads(text)
         if "packages" in root:
             for path,p in root["packages"].items():
@@ -128,7 +134,7 @@ def query(packages):
 
 
 def analyze(agent, report, query_osv):
-    errors, hooks, locks = [], [], []
+    errors, hooks, locks, manifests = [], [], [], []
     scopes = {}
     def cargo_scopes(text):
         try:
@@ -149,13 +155,26 @@ def analyze(agent, report, query_osv):
         except core.GitHubError as exc:
             errors.append(dict(side=side, reason="tree unavailable", status=exc.status_code))
             return []
-        paths = sorted(p for p in tree if Path(p).name in core.LOCKFILE_NAMES | {"package.json", "Cargo.toml"})
+        scripts = {}
+        script_bytes = 0
+        paths = sorted((p for p in tree if core.is_lockfile(p) or gh_gradle.is_manifest(p)
+                        or Path(p).name in ("package.json", "Cargo.toml")),
+                       key=lambda p: (not core.is_lockfile(p), p))
         if len(paths) > 100:
             errors.append(dict(side=side, reason="manifest limit", skipped=len(paths)-100))
         for path in paths[:100]:
             name = Path(path).name
             try:
-                if name not in LOCKS and name not in ("package.json", "Cargo.toml"):
+                if gh_gradle.is_manifest(path):
+                    text = read(agent, report, sha, path, tree[path])
+                    script_bytes += len(text.encode())
+                    if len(text) > 1024**2 or script_bytes > 16 * 1024**2:
+                        raise ValueError("Gradle manifest size limit")
+                    scripts[path] = text
+                    continue
+                if gh_gradle.is_lock(path):
+                    name = path
+                elif name not in LOCKS and name not in ("package.json", "Cargo.toml"):
                     raise ValueError("Unsupported lock")
                 text = read(agent, report, sha, path, tree[path])
                 if name == "Cargo.toml":
@@ -169,22 +188,32 @@ def analyze(agent, report, query_osv):
                 skipped = []
                 entries = list(parse(name, text, skipped=skipped))
                 if skipped:
-                    errors.append(dict(side=side, path=path, reason="malformed go.sum rows",
+                    errors.append(dict(side=side, path=path, reason="malformed Gradle lock rows" if gh_gradle.is_lock(path) else "malformed go.sum rows",
                                        skipped=len(skipped), lines=skipped[:10]))
-                if not entries and name != "go.sum":
+                if not entries and name != "go.sum" and not gh_gradle.is_lock(path):
                     raise ValueError("No packages parsed")
                 locks.append(dict(path=path, side=side, packages=len(entries),
                                   partial=bool(skipped) or name in ("pnpm-lock.yaml","yarn.lock")))
                 rows.extend(dict(p, path=path) for p in entries)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError, ImportError, core.GitHubError) as exc:
                 errors.append(dict(side=side, path=path, reason=type(exc).__name__))
+        declarations, scanned = gh_gradle.declarations(scripts, side, errors)
+        manifests.extend(scanned)
+        for decl in declarations:
+            item = package("Maven", decl.pop("module"), decl.pop("version"))
+            rows.append(dict(item, evidence="declared", **decl))
         return rows
     old = collect(report.get("audited_sha"), "base")
     rows = collect(report["latest_sha"], "target")
     def key(p):
+        if p.get("evidence") == "declared":
+            return "declared", p["name"], p["version"]
         return p["path"], p["name"], p["version"]
     previous = {}
+    versions = {}
     for p in old:
+        if p.get("evidence"):
+            versions.setdefault((p["evidence"], p["name"]), set()).add(p["version"])
         previous.setdefault(key(p), []).append(p)
     base_missing = any(e.get("side") == "base" for e in errors)
     for p in rows:
@@ -193,6 +222,16 @@ def analyze(agent, report, query_osv):
         prior = previous.get(key(p), [])
         p["changes"] = ([k for k in ("source_id", "integrity") if all(p[k] != x[k] for x in prior)]
                         if prior else ["base-unknown"] if base_missing else ["new"] if report.get("audited_sha") else [])
+        if p.get("evidence") and not base_missing:
+            prior_versions = versions.get((p["evidence"], p["name"]), set())
+            if prior_versions and p["version"] not in prior_versions:
+                p["changes"] = ["version"]
+                p["previous_versions"] = sorted(prior_versions)
+            elif prior and all(x["path"] != p["path"] for x in prior):
+                p["changes"] = ["declaration-path"]
+    target_names = {(p.get("evidence"), p["name"]) for p in rows}
+    missing = [dict(evidence=kind, name=name, previous_versions=sorted(values))
+               for (kind, name), values in sorted(versions.items()) if (kind, name) not in target_names]
     if query_osv:
         for i in range(0, min(len(rows), 10000), 100):
             try:
@@ -202,11 +241,15 @@ def analyze(agent, report, query_osv):
                 break
     rows.sort(key=lambda p: (not p.get("advisories"), not p["changes"], not p["lifecycle"], p["name"]))
     return dict(checked_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                inventory_version=INVENTORY_VERSION, gradle_manifests=manifests,
+                gradle_not_observed=missing[:100], gradle_not_observed_count=len(missing),
                 packages=rows, locks=locks, errors=errors, lifecycle=hooks, osv_requested=query_osv,
                 sources=Counter(p["host"] for p in rows if p["host"]).most_common(50),
                 new_hosts=sorted({p["host"] for p in rows if p["host"]}-{p["host"] for p in old}) if old and not base_missing else [],
                 coverage=dict(entries=len(rows), osv_checked=sum(bool(p.get("osv_complete")) for p in rows),
                               affected=sum(bool(p.get("advisories")) for p in rows) if any("advisories" in p for p in rows) else None,
+                              gradle_declared=sum(p.get("evidence")=="declared" for p in rows),
+                              gradle_locked=sum(p.get("evidence")=="locked" for p in rows),
                               lockfiles=sum(x["side"]=="target" for x in locks), errors=len(errors),
-                              partial=bool(errors or any(x["partial"] for x in locks)
+                              partial=bool(errors or manifests or any(x["partial"] for x in locks)
                                            or (query_osv and any(not p.get("osv_complete") for p in rows)))))

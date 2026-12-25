@@ -25,6 +25,8 @@ import gh_audit as core
 import gh_review as review
 import gh_journal as journal
 import gh_inventory
+import gh_jvm
+import gh_bundle
 import gh_tools
 import gh_evidence
 from gh_review import FULL_HUNK_RE, lines as _lines
@@ -374,9 +376,11 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         import importlib.util
         grammars = [suffix for suffix, (lang, _) in review.GRAMMARS.items()
                     if importlib.util.find_spec("tree_sitter") and importlib.util.find_spec("tree_sitter_" + lang)]
+        release_tools = {name: bool(shutil.which(name)) for name in
+                         ("gh", "7z", "dpkg-deb", "osslsigncode", "codesign", "bwrap")}
+        release_tools.update(gh_bundle.android_capabilities())
         return dict(api_version=3, transport=self.transport, tool_profile=self.tool_profile,
-                    release_tools={k:bool(shutil.which(k)) for k in
-                                   ("gh", "7z", "dpkg-deb", "osslsigncode", "codesign", "bwrap")},
+                    release_tools=release_tools,
                     minisign=bool(importlib.util.find_spec("cryptography")),
                     cli_only=["verify_local_bundle","gh_rebuild.py","gh_watch.py","add_waiver","import_review"], tools=list(self.tools), function_extensions=[".py", ".pyi", *grammars],
                     statuses=list(journal.STATES), max_diff_chars=gh_tools.MAX_CHARS)
@@ -575,11 +579,17 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         rows = []
         baseline = report["status"] == "UNAUDITED"
         if not baseline:
+            moves = review.MoveIndex()
             with closing(self.db.connect()) as db:
                 for path, patch in _patches(db, audit_id, [f["filename"] for f in files]):
-                    for severity, category, number, change in review.behavior(patch, path):
+                    for severity, category, number, change in review.behavior(patch, path, moves):
                         rows.append(dict(file=path, severity=severity, category=category, line=number,
                                          side="base" if change == "removed" else "target"))
+            for row in rows:
+                if row["category"] in ("rollback-removed", "security-check-removed"):
+                    target = moves.candidate(row["file"], row["line"])
+                    if target:
+                        row["possible_move"] = target
         flags = Counter(flag for c in report["commits"] for flag in c.get("origin_flags", []))
         return dict(baseline=baseline, origin_flags=dict(flags),
                     origins_unavailable=sum("origin_flags" not in c for c in report["commits"]),
@@ -613,8 +623,11 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
     def get_changed_functions(self, audit_id: str, path: str, side: str = "both",
                               include_callers: bool = True, symbol: str = "", include_source: bool = True,
                               offset: int = 0, limit: int = 10, source_offset: int = 0,
-                              source_offsets: dict[str, dict[str, int]] | None = None) -> dict[str, Any]:
-        """Locate changed functions and possible callers within a file. Updates fetch pinned source from GitHub. Baselines use stored snapshots. Check per-side parse errors."""
+                              source_offsets: dict[str, dict[str, int]] | None = None,
+                              cross_file: bool = False) -> dict[str, Any]:
+        """Locate changed functions and possible callers. For Java/Kotlin cross_file=true also scans other changed files, using pinned local Git when available. Check per-side parse errors."""
+        if type(cross_file) is not bool or (cross_file and (not include_callers or Path(path).suffix.lower() not in gh_jvm.SUFFIXES)):
+            raise ValueError("cross_file requires Java or Kotlin and include_callers=true")
         max_functions = gh_tools.page_limit("get_changed_functions")
         page([], offset, limit, max_functions)
         if side not in ("base", "target", "both") or type(source_offset) is not int or source_offset < 0:
@@ -642,7 +655,11 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             try:
                 if not sha or any(p in ("", ".", "..") for p in filename.split("/")) or "\\" in filename:
                     raise ValueError("Missing SHA or invalid path")
-                source = raw if baseline else self.client.get_file_text(report["repo"], filename, sha)
+                source = raw if baseline else None
+                if cross_file and source is None:
+                    source = self.cache.cached_source(report["repo"], sha, filename)
+                if source is None:
+                    source = self.client.get_file_text(report["repo"], filename, sha)
                 index[which] = review.functions(filename, source)
                 sources[which] = source.split("\n")
             except (ImportError, SyntaxError, ValueError, RecursionError, core.GitHubError) as exc:
@@ -698,13 +715,43 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                 item.update(added_calls=dict(new-old), removed_calls=dict(old-new))
             if len(item) > 1:
                 items.append(item)
+        if cross_file:
+            targets = {}
+            for which, source_lines in sources.items():
+                package = re.search(r"(?m)^\s*package\s+([\w.]+)", "\n".join(source_lines))
+                targets[which] = {}
+                for item in items:
+                    if which not in item:
+                        continue
+                    owner, _, method = item[which]["name"].rpartition(".")
+                    qualified = ".".join(x for x in (package[1] if package else "", owner) if x)
+                    targets[which].setdefault(method, []).append((item["symbol"], qualified, item[which]["arity"]))
+            files = {f["filename"]: f for f in report["files_summary"] if f.get("has_patch")
+                     and f["filename"] != path and Path(f["filename"]).suffix.lower() in gh_jvm.SUFFIXES}
+
+            def cached(which, candidate):
+                previous = which == "base"
+                sha = report["audited_sha" if previous else "latest_sha"]
+                filename = files[candidate].get("previous_filename", candidate) if previous else candidate
+                return self.cache.cached_source(report["repo"], sha, filename)
+
+            with closing(self.db.connect()) as db:
+                matches, coverage = gh_jvm.changed_callers(_patches(db, audit_id, list(files)), targets, baseline,
+                                                           review.parse_tree, review.lines, cached)
+            output["caller_coverage"] = dict(scope="other changed JVM files with matching patch text", **coverage)
+            for item in items:
+                for which in targets:
+                    if which in item:
+                        item[which]["possible_external_callers"] = matches.get((which, item["symbol"]), [])
         return {**output, "items": items, "errors": errors, "path": path, "baseline": baseline}
 
     def get_diffs(self, audit_id: str, kinds: str = "build,code,lockfile",
                   paths: list[str] | None = None, context_lines: int = 1,
                   offset: int = 0, limit: int | None = None, min_risk_score: int = 0,
-                  cursor: str = "", line_numbers: bool = False) -> dict[str, Any]:
-        """Read multiple stored patches or baseline snapshots offline. Inspect skipped_files and follow next_cursor with unchanged filters. Use get_file_content for missing source."""
+                  cursor: str = "", line_numbers: bool = False, compact: bool = False) -> dict[str, Any]:
+        """Read multiple stored patches or baseline snapshots offline. Use compact=true for page-local file lists and skipped_reasons. Follow next_cursor with unchanged filters. Use get_file_content for missing source."""
+        if type(compact) is not bool:
+            raise ValueError("Expected boolean compact")
         adaptive = limit is None
         if adaptive:
             limit = gh_tools.MAX_CHARS
@@ -735,6 +782,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             cold = _patches(db, audit_id, missing)
             new_lengths, requested = [], []
             slices = {}
+            visible = []
             for i, f in enumerate(selected):
                 path = f["filename"]
                 header = (("\n" if i else "") +
@@ -754,6 +802,7 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                 if adaptive and i >= index and offset + 16000 <= total < offset + limit < end:
                     limit = total - offset
                 if i >= index and total < offset + limit and end > offset:
+                    visible.append(f)
                     region = slice(max(0, offset-total), offset+limit-total)
                     if body is None:
                         requested.append(path)
@@ -769,7 +818,12 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                 body = render(raw)
                 chunks[slot] = (header + body)[region]
             db.executemany("INSERT OR REPLACE INTO patch_lengths_v2 VALUES (?,?,?,?,?)", new_lengths)
-        return {"baseline": baseline, "line_numbers": line_numbers, "context_lines": context_lines,
+        counts = {}
+        if compact:
+            counts = dict(included_count=len(selected), skipped_count=len(skipped),
+                          skipped_reasons=dict(Counter(f["reason"] for f in skipped)))
+            selected, skipped = visible, []
+        return {**counts, "baseline": baseline, "line_numbers": line_numbers, "context_lines": context_lines,
                 "included_files": [{k: f.get(k, 0) for k in ("filename", "kind", "status", "additions",
                                                               "deletions", "risk_score")} for f in selected],
                 "skipped_files": skipped, "items": "".join(chunks), "total": total,
@@ -992,15 +1046,28 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         """Download one base archive and one target archive to compare contents, build files first. Select matching artifacts with get_assets."""
         report = self._report(audit_id)
         def download(side, name):
-            if not name.lower().endswith(ARCHIVES):
+            if not name.lower().endswith(ARCHIVES + (".apk",)):
                 raise ValueError("Expected supported archive")
             item = self._asset(report, side, name)
             with self._track_digest_mismatch(audit_id, side, name):
                 data = core.download_checked_asset(self.client, item, repo=report["repo"])
             self._record_hash(audit_id, side, name, hashlib.sha256(data).hexdigest())
             return data
+        if base_asset.lower().endswith(".apk") != target_asset.lower().endswith(".apk"):
+            raise ValueError("Compare APK with APK only")
         result = compare_archives(download("base", base_asset), base_asset,
                                   download("target", target_asset), target_asset)
+        if "apk" in result:
+            apk = result["apk"]
+            pair = json.dumps([base_asset, target_asset])
+            evidence = dict(base_asset=base_asset, target_asset=target_asset,
+                            base_sha256=result["before"]["sha256"], target_sha256=result["after"]["sha256"],
+                            same_signers=apk["same_signers"], same_package=apk["same_package"],
+                            base_signers=apk["before"].get("signer_sha256"),
+                            target_signers=apk["after"].get("signer_sha256"))
+            # A later run lacking the SDK must not erase a verified signer change.
+            if evidence["same_signers"] is not None or pair not in self._checks(audit_id, "apk_pairs"):
+                self._save_checks(audit_id, "apk_pairs", {pair: evidence})
         changes = result.pop("changes")
         return {**result, "base_fingerprint": report["base_assets"].get(base_asset),
                 **page(changes, offset, limit)}
@@ -1078,7 +1145,6 @@ def run(args):
                 raise ValueError("Review exceeds import limit")
             result = gh_evidence.import_review(agent, request["audit_id"], json.loads(raw.decode("utf-8-sig")))
         elif args.tool == "verify_local_bundle":
-            import gh_bundle
             request = json.loads(args.arguments)
             result = gh_bundle.offline(agent, request["audit_id"], Path(request["directory"]))
         elif args.tool in TOOLS:
