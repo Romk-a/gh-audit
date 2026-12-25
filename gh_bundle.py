@@ -398,7 +398,7 @@ def incomplete_checks(release):
     return sorted(missing)
 
 
-def verify(agent, report, assets, signatures, attestations, compare, inspect_installers, local=None):
+def verify(agent, report, assets, signatures, attestations, compare, inspect_installers, local=None, apk_comparator=None):
     if not assets:
         raise ValueError("No assets on release")
     if len(assets) > 64 or sum(a["size"] for a in assets) > 512*MIB:
@@ -414,9 +414,8 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                 raise ValueError("Unsafe, duplicate or oversized asset")
             item = results[name] = {}
             try:
-                url = f"{agent.client.api_base}/repos/{repo}/releases/assets/{a['id']}"
                 if local is None:
-                    data = core.download_checked_asset(agent.client, dict(a, url=url), repo=repo)
+                    data = core.download_checked_asset(agent.client, a, repo=repo)
                 else:
                     source = local/name
                     if source.is_symlink() or not source.is_file() or source.stat().st_size != a["size"]:
@@ -495,8 +494,15 @@ def verify(agent, report, assets, signatures, attestations, compare, inspect_ins
                 if needs_authenticode(name):
                     item["authenticode"] = run_check(["osslsigncode","verify","-in",str(path)])
             if lower.endswith(".apk"):
-                item.update(apk_metadata(path, signatures, inspect_installers or compare))
-            if attestations and needs_attestation(name):
+                item.update(apk_metadata(path, signatures, inspect_installers or compare or apk_comparator is not None))
+                if apk_comparator is not None:
+                    try:
+                        apk_comparator(path, item)
+                    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+                        warnings.append(f"source-vs-APK failed for {name}: {type(exc).__name__}")
+            if attestations and needs_attestation(name) and not core.is_github_repo(repo):
+                item["attestation"] = "unsupported-provider"
+            elif attestations and needs_attestation(name):
                 item["attestation"] = run_check(["gh","attestation","verify",str(path),"-R",repo,
                                                   "--source-digest",sha,"--format","json"])
             if not lower.endswith(PACKAGES) or not (inspect_installers or compare):

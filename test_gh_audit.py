@@ -933,6 +933,7 @@ class EndToEndMockTests(unittest.TestCase):
                 check=True,
             )
 
+            (work / "before.txt").write_text("unchanged\n")
             (work / "old_name.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=work, check=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=work, check=True, capture_output=True)
@@ -940,6 +941,8 @@ class EndToEndMockTests(unittest.TestCase):
                 ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
             ).stdout.strip()
 
+            (work / "before.txt").rename(work / "after.txt")
+            (work / "blob.unknown").write_bytes(b"abc\x00def")
             (work / "old_name.py").unlink()
             (work / "модуль_новый.py").write_text("x = 1\ny = 2\nz = 3\nw = 4\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=work, check=True)
@@ -950,9 +953,10 @@ class EndToEndMockTests(unittest.TestCase):
 
             cache = gh_audit.LocalGitCache(cache_dir=tmp_path / "cache")
             cmp_data = cache.compare("acme/unicode", sha1, sha2, remote_url=str(work))
-            self.assertEqual(len(cmp_data["files"]), 1)
-            f0 = cmp_data["files"][0]
-            self.assertEqual(f0["filename"], "модуль_новый.py")
+            files = {f["filename"]: f for f in cmp_data["files"]}
+            self.assertEqual(files["blob.unknown"]["patch_exclusion"], "binary")
+            self.assertEqual(files["after.txt"]["patch_exclusion"], "unchanged_rename")
+            f0 = files["модуль_новый.py"]
             self.assertEqual(f0["status"], "renamed")
             self.assertEqual(f0["additions"], 1)
 

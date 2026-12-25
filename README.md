@@ -10,7 +10,7 @@
 
 # gh-audit
 
-A local CLI and MCP server for reviewing GitHub updates. Pin the commit you reviewed, inspect what changed, and decide when to move that pin.
+A local CLI and MCP server for reviewing GitHub, Forgejo and Gitea updates. Pin the commit you reviewed, inspect what changed, and decide when to move that pin.
 
 Release notes say “maintenance update.” Did the installer change? Did someone replace a download under the same tag? **gh-audit** shows the relevant files, lines, and release metadata so you can check.
 
@@ -38,6 +38,10 @@ The demo uses the same scanner as a live check. [See a real comparison and a fal
 The packaged command is **gh-audit-mcp** (Python 3.11+). The PyPI project named gh-audit belongs to another publisher. Installed commands use a separate user configuration. Set `GH_AUDIT_CONFIG` to an absolute path to reuse your checkout configuration.
 
 For repeated checks, run `pipx install gh-audit-mcp`. Use `gh-audit-mcp check pallets/click --api-only` for a one-off public snapshot. The [GitHub Marketplace action](https://github.com/marketplace/actions/gh-audit-release-review) produces a SARIF or JSON baseline in CI.
+
+## Public Forgejo and Gitea projects
+
+Starting in 1.3.0, use an HTTPS repository URL or `host/owner/repo`. Run `gh-audit-mcp check https://codeberg.org/forgejo/forgejo --json` for a one-off check. Use Git for full comparisons. See [provider limitations](docs/installation.md#repository-hosts).
 
 ## Quick start
 
@@ -184,5 +188,7 @@ Run `./run.sh agent get_capabilities` to check for API version 3. Start with `ge
 API 3 adds `get_argument_changes`, `get_behavior_history`, `compare_versions`, `get_asset_hashes`, `get_trust_assessment`, `export_sarif`, `export_review`, `get_external_reviews` and `get_external_review`. The two trust profiles are advisory. Only the local CLI can add expiring exceptions or import external evidence. Review bundles do not grant trust.
 
 When a release lacks publisher digests, checking and approving can each download up to 64 assets (64 attempts, 100 MiB per file, 512 MiB total including partial reads) to pin SHA-256. Missing evidence prevents approval. Legacy size-only pins need a new manual review. Local hashes establish continuity from first observation.
+
+For Android, `verify_release_bundle(compare_source=true)` checks the same APK bytes used for signature verification against pinned source and local JAR/AAR metadata. Only `query_maven=true` sends direct library coordinates to Maven Central. Add `query_transitive=true` for one level of fixed POM dependencies. The comparison reports generated class candidates and DEX URL locations. Use `watch --ota` with a trusted local policy to monitor signed InstaEclipse-format manifests independently of Git tags. See [Android checks](docs/evidence.md#android).
 
 Use `./run.sh watch --once` for a scheduler or `./run.sh watch --interval 3600` for a persistent monitor. It emits JSON lines. Rebuilds require explicitly supplied local recipes. See the [API 3 operations guide](https://github.com/Romk-a/gh-audit/blob/main/docs/evidence.md).

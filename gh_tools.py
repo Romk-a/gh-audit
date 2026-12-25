@@ -28,7 +28,7 @@ COMPACT = (
 # Only descriptions are added to the SDK's generated schemas. Runtime validators
 # and the existing Python signatures remain authoritative.
 COMMON = {
-    "repo": "Configured GitHub owner/repo from list_projects.",
+    "repo": "Configured owner/repo or host/owner/repo from list_projects.",
     "audit_id": "Local audit_id from audit_project, check_updates or get_audit_history.",
     "review_id": "Exact review_id paired with this audit_id. Requires user approval.",
     "track": "auto, releases, tags or branch:<name>.",
@@ -52,7 +52,7 @@ COMMON = {
     "symbols": "Extra symbol names to find in changed tests.",
     "only_actionable": "Group unchanged repositories separately and keep updates, errors and pending issues visible.",
     "include_overview": "Include findings, changed files and commits. Check overview.truncated.",
-    "local_git": "auto selects Git when useful, true forces local Git, false uses the GitHub API only.",
+    "local_git": "auto selects Git when useful, true forces local Git, false uses the repository API only.",
     "format": "Overview style when requested. compact groups signals, minimal prioritizes risks, full expands details.",
     "max_chars": f"Character budget per compact or minimal overview, {OVERVIEW_MIN}–{OVERVIEW_MAX}.",
     "severity": "CRITICAL, HIGH, MEDIUM or INFO. Empty selects all levels.",
@@ -61,7 +61,9 @@ COMMON = {
     "exclude_boilerplate": "When true, omit localization files (assets/lang/*.json, locales) and schema/doc boilerplate hosts.",
     "hosts_only": "When true, omit rows without a parsed hostname (such as generic dynamic method calls).",
     "compare_base": "When true on an UPDATE, also compare matching base and target APKs (signer, permissions, components).",
-    "compare_source": "When true, compare compiled APK DEX strings, classes, permissions and exported components against pinned target source in local Git cache.",
+    "query_maven": "Requires compare_source. Explicitly send direct Gradle coordinates to Maven Central to inspect AAR/JAR metadata. Off by default.",
+    "query_transitive": "Requires query_maven. Fetch direct POMs and one level of fixed compile/runtime dependencies from Maven Central. Off by default.",
+    "compare_source": "When true, compare compiled APK DEX strings, classes, permissions and exported components against pinned target source and local JAR/AAR names. May clone the repository.",
     "kinds": "Comma-separated build, code, lockfile, test, doc or all.",
     "context_lines": f"Unchanged lines around each change or match, 0–{MAX_CONTEXT}.",
     "min_risk_score": "Include files at or above this nonnegative risk score.",
@@ -98,7 +100,7 @@ COMMON = {
 
 CHAR_PAGES = {"get_file_content", "get_file_lines", "get_file_diff", "get_diffs", "get_external_review"}
 OVERRIDES = {
-    "add_project": {"repo": "GitHub owner/repo or GitHub repository URL to start tracking."},
+    "add_project": {"repo": "GitHub owner/repo or a GitHub, Forgejo or Gitea URL to start tracking."},
     "get_review_notes": {"audit_id": "Optional saved audit ID for this repository. Omit for all reviews."},
     "get_changed_functions": {"side": "base, target or both revisions."},
     "get_findings": {"path": "Exact path to filter findings. Empty selects all files.",
@@ -107,7 +109,7 @@ OVERRIDES = {
     "search_files": {"max_chars": f"Page character budget, {SEARCH_MIN}–{MAX_CHARS}."},
     "get_source_files": {"paths": "1–12 repository-relative paths.",
                          "offset": "Zero-based character offset applied to each file.",
-                         "side": "stored reads local evidence. base and target fetch full files from GitHub."},
+                         "side": "stored reads local evidence. base and target fetch full files from the repository."},
     "record_source_review": {"paths": "1–100 saved paths, excluding summarized lockfiles."},
 }
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gh-audit-mcp"
-version = "1.2.0"
-description = "Inspect GitHub updates, risk-ranked diffs and release assets with a local CLI and MCP server"
+version = "1.3.0"
+description = "Inspect GitHub, Forgejo and Gitea updates, risk-ranked diffs and release assets with a local CLI and MCP server"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -31,5 +31,5 @@ gh-audit-mcp = "gh_launch:main"
 
 [tool.setuptools]
 include-package-data = false
-py-modules = ["gh_agent", "gh_analysis", "gh_apk_diff", "gh_audit", "gh_axml", "gh_bundle", "gh_dependencies", "gh_evidence",
-              "gh_gradle", "gh_inventory", "gh_jvm", "gh_journal", "gh_launch", "gh_management", "gh_rebuild", "gh_review", "gh_tools", "gh_watch"]
+py-modules = ["gh_agent", "gh_analysis", "gh_android_libs", "gh_apk_diff", "gh_audit", "gh_axml", "gh_bundle", "gh_dependencies", "gh_dex", "gh_evidence",
+              "gh_gradle", "gh_inventory", "gh_jvm", "gh_journal", "gh_launch", "gh_management", "gh_ota", "gh_providers", "gh_rebuild", "gh_review", "gh_tools", "gh_watch"]

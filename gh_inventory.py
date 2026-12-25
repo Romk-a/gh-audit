@@ -298,7 +298,7 @@ class Inventory:
         return self._inventory(audit_id, "supply", offset, limit)
 
     def sync_review_issues(self, repo: str, offset: int = 0, limit: int = 10) -> dict[str, Any]:
-        """Fetch linked GitHub issue states and cache them locally. Closed issues trigger review without resolving local findings or writing to GitHub."""
+        """Fetch linked repository issue states and cache them locally. Closed issues trigger review without resolving local findings or writing to the repository."""
         repo = self._entry(repo).repo
         import gh_journal
         with closing(self.db.connect()) as db:
@@ -307,8 +307,8 @@ class Inventory:
         for row in result["items"]:
             number = int(row["github_issue"])
             issue = self.client.get_json(f"/repos/{repo}/issues/{number}")
-            if issue.get("number") != number or "pull_request" in issue:
-                raise ValueError("Expected linked GitHub issue")
+            if issue.get("number") != number or issue.get("pull_request") is not None:
+                raise ValueError("Expected linked repository issue")
             row.update(github_state=issue["state"], recheck_required=issue["state"] == "closed"
                        and row["status"] in gh_journal.ACTIVE)
         self._save_checks("repo:"+repo.lower(), "linked", {
@@ -318,7 +318,7 @@ class Inventory:
 
     def audit_dependencies(self, audit_id: str, query_osv: bool = False, offset: int = 0,
                            limit: int = 50, refresh: bool = False) -> dict[str, Any]:
-        """Inventory locks and static Gradle declarations at pinned revisions. Check coverage.partial. May fetch GitHub files. Only query_osv=true sends package names and versions to OSV."""
+        """Inventory locks and static Gradle declarations at pinned revisions. Check coverage.partial. May fetch repository files. Only query_osv=true sends package names and versions to OSV."""
         page([], offset, limit)
         if type(query_osv) is not bool or type(refresh) is not bool:
             raise ValueError("Expected boolean query_osv and refresh")
@@ -333,17 +333,49 @@ class Inventory:
     def verify_release_bundle(self, audit_id: str, verify_hashes: bool = True, verify_signatures: bool = True,
                               verify_attestations: bool = True, compare_embedded_binaries: bool = True,
                               inspect_installers: bool = True, compare_base: bool = False,
-                              compare_source: bool = False) -> dict[str, Any]:
-        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. Set compare_base=true to diff base/target APKs or compare_source=true for source-vs-APK checks."""
+                              compare_source: bool = False, query_maven: bool = False,
+                              query_transitive: bool = False) -> dict[str, Any]:
+        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. Use compare_base for APK changes, compare_source for pinned Git and local libraries. Only query_maven=true sends coordinates to Maven Central."""
+        if type(query_transitive) is not bool or (query_transitive and query_maven is not True):
+            raise ValueError("query_transitive requires query_maven=true")
+        if type(query_maven) is not bool or (query_maven and compare_source is not True):
+            raise ValueError("query_maven requires compare_source=true")
         if verify_hashes is not True:
             raise ValueError("Digest checks cannot be disabled")
         if type(compare_base) is not bool or type(compare_source) is not bool:
             raise ValueError("Expected boolean compare_base and compare_source")
         report = self._report(audit_id)
+        source_comparisons = {}
+        src_facts = None
+        declared = []
+
+        def compare_apk(path, metadata):
+            # Inspect the exact bytes already hashed and signature-checked by gh_bundle.
+            nonlocal src_facts, declared
+            if src_facts is None:
+                sha = report.get("latest_sha")
+                rdir = self.cache.repo_dir(report["repo"])
+                if not sha:
+                    raise ValueError("Missing pinned SHA")
+                if not rdir.is_dir():
+                    rdir = self.cache.ensure_repo(report["repo"], [sha])
+                deps = self._checks(audit_id, "deps").get("latest")
+                if not deps:
+                    deps = gh_dependencies.analyze(self, report, query_osv=False)
+                    self._save_checks(audit_id, "deps", {"latest": deps})
+                packages = deps.get("packages", [])
+                declared = [p["name"] for p in packages if p.get("name")]
+                src_facts = gh_apk_diff.source_facts_from_git(
+                    rdir, sha, dependencies=packages, query_maven=query_maven,
+                    query_transitive=query_transitive)
+            facts = gh_apk_diff.extract_apk_facts(path, metadata)
+            source_comparisons[path.name] = gh_apk_diff.compare_apk_to_source(facts, src_facts, declared)
+
         try:
             assets = self._assets(report, "target")
             data = gh_bundle.verify(self, dict(report, audit_id=audit_id), assets, verify_signatures, verify_attestations,
-                                    compare_embedded_binaries, inspect_installers)
+                                    compare_embedded_binaries, inspect_installers,
+                                    apk_comparator=compare_apk if compare_source else None)
         except (ValueError, RuntimeError, OSError) as exc:
             self._save_checks(audit_id, "bundle", {"latest": dict(error=type(exc).__name__, assets={},
                 warnings=["release recheck failed"], coverage=dict(digest_checked=0, attestations_verified=0))})
@@ -377,39 +409,6 @@ class Inventory:
                 data.setdefault("warnings", []).append(f"base APK comparison failed: {type(exc).__name__}")
             data["base_comparisons"] = base_comparisons
         if compare_source:
-            source_comparisons = {}
-            rdir = self.cache.repo_dir(report["repo"])
-            sha = report.get("latest_sha")
-            if not (rdir.is_dir() and sha):
-                data.setdefault("warnings", []).append("source-vs-APK comparison skipped: local git cache unavailable")
-            else:
-                import tempfile
-                deps_data = self._checks(audit_id, "deps").get("latest")
-                if not deps_data:
-                    try:
-                        deps_data = gh_dependencies.analyze(self, report, query_osv=False)
-                        self._save_checks(audit_id, "deps", {"latest": deps_data})
-                    except (ValueError, RuntimeError, OSError, core.GitHubError):
-                        deps_data = {}
-                declared = [p.get("name", "") for p in (deps_data.get("packages") or []) if p.get("name")]
-                src_facts = gh_apk_diff.source_facts_from_git(rdir, sha)
-                for a in assets:
-                    name = a["name"]
-                    if not name.lower().endswith(".apk"):
-                        continue
-                    try:
-                        raw_apk = core.download_checked_asset(
-                            self.client, dict(a, url=f"{self.client.api_base}/repos/{report['repo']}/releases/assets/{a['id']}"),
-                            repo=report["repo"],
-                        )
-                        with tempfile.TemporaryDirectory() as tmp:
-                            apk_file = Path(tmp) / name
-                            apk_file.write_bytes(raw_apk)
-                            meta = data.get("assets", {}).get(name) or gh_bundle.apk_metadata(apk_file)
-                            apk_facts = gh_apk_diff.extract_apk_facts(apk_file, meta)
-                            source_comparisons[name] = gh_apk_diff.compare_apk_to_source(apk_facts, src_facts, declared)
-                    except (ValueError, RuntimeError, OSError, core.GitHubError) as exc:
-                        data.setdefault("warnings", []).append(f"source-vs-APK failed for {name}: {type(exc).__name__}")
             data["source_comparisons"] = source_comparisons
         self._save_checks(audit_id, "bundle", {"latest": data})
         return data
@@ -454,6 +453,8 @@ class Inventory:
         if self._checks(audit_id, "hash_conflicts"):
             limits.append("conflicting asset hashes")
         if release:
+            if any(row.get("partial") for row in release.get("source_comparisons", {}).values()):
+                limits.append("partial APK source or library comparison")
             if release.get("error"):
                 limits.append("release recheck failed")
             elif not release.get("tag_rechecked"):
@@ -468,7 +469,12 @@ class Inventory:
                 limits.append("no verified attestations")
             if any(r.get("inspection") in ("incomplete", "partial") for r in release["assets"].values()):
                 limits.append("partial package inspection")
-        return dict(summary=summary, project=project, limitations=limits,
+        ota = self._checks(audit_id, "ota").get("latest")
+        if ota and ota["status"] != "VERIFIED":
+            limits.append("OTA verification failed: " + ota["status"])
+        elif ota and ota["candidates"]:
+            limits.append("new OTA builds need review")
+        return dict(summary=summary, project=project, limitations=limits, ota=ota,
                     trust=trust,
                     asset_hashes=self.get_asset_hashes(audit_id)["items"],
                     security=self.get_security_overview(audit_id, limit=5),

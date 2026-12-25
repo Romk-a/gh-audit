@@ -1,5 +1,16 @@
 # Release history
 
+## 1.3.0
+
+- Match APK type names against pinned local JAR/AAR files and explain permissions with library manifests. Maven Central AAR/JAR lookup and one level of POM dependencies require separate opt-ins.
+- Report DEX URL sites, matching library host literals, generated class candidates and reference-only types. Keep inferred origins visible for review.
+- Inspect providers that share a class but have different authorities. Report missing APK metadata and distinguish class-name evidence from source declarations.
+- Monitor signed schema-1 Android OTA manifests with `watch --ota`. Detect serial rollback, replaced manifests and changed build hashes independently of release tags.
+- Track public Forgejo and Gitea projects by HTTPS URL or host/owner/repo. Existing owner/repo entries keep using GitHub.
+- Resolve exact Forgejo tags and branches, check same-repository release downloads and report unavailable GitHub attestations explicitly.
+- Use local Git by default for Forgejo/Gitea comparisons. API-only mode respects the Git restriction and reports incomplete comparisons.
+- Distinguish Git-reported binaries and content-preserving renames from missing text patches in coverage.
+
 ## 1.2.0
 
 - Trace Java and Kotlin changes across files and inspect static Gradle dependencies.

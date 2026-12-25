@@ -12,7 +12,7 @@ Find [io.github.Romk-a/gh-audit in the MCP Registry](https://registry.modelconte
 }
 ```
 
-The executable is `gh-audit-mcp`, the argument is `mcp`, and the transport is stdio. Clients supporting MCPB 0.4 and the uv runtime can also load the [release bundle](https://github.com/Romk-a/gh-audit/releases/download/v1.2.0/gh-audit.mcpb). It resolves Python dependencies on first use.
+The executable is `gh-audit-mcp`, the argument is `mcp`, and the transport is stdio. Clients supporting MCPB 0.4 and the uv runtime can also load the [release bundle](https://github.com/Romk-a/gh-audit/releases/download/v1.3.0/gh-audit.mcpb). It resolves Python dependencies on first use.
 
 Use the same GH_AUDIT_CONFIG for the client and CLI. In a GUI, use the absolute executable path returned by `command -v gh-audit-mcp` if PATH differs. Keep access to project management and approval disabled unless explicitly needed.
 

@@ -27,6 +27,8 @@ def manifest_details(elements):
             if not attrs.get("name"):
                 raise ValueError("Unnamed Android component")
             key = path[2] + ":" + attrs["name"]
+            if path[2] == "provider" and attrs.get("authorities"):
+                key += "@" + attrs["authorities"]
             if key in components or len(components) >= 4096:
                 raise ValueError("Duplicate or excessive Android components")
             components[key] = {k: attrs.get(k) for k in ("exported", "enabled", "permission", "targetActivity")}

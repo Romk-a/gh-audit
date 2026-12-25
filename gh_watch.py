@@ -13,6 +13,7 @@ import gh_agent
 import gh_audit as core
 import gh_evidence
 import gh_rebuild
+import gh_ota
 
 
 def recipes_from(path):
@@ -97,10 +98,23 @@ def _main(argv=None):
     parser.add_argument("--interval", type=int, default=3600, help="Seconds after each pass, minimum 60")
     parser.add_argument("--profile", choices=gh_evidence.PROFILES, default="standard")
     parser.add_argument("--recipes", type=Path, help="Explicit trusted local JSON recipes, disabled by default")
+    parser.add_argument("--ota", type=Path, help="Only check the signed OTA channel in this trusted local policy")
     parser.add_argument("--audit-id", help="Run recipes once on this saved audit instead of polling")
     args = parser.parse_args(argv)
     if args.interval < 60 or (args.audit_id and not args.recipes):
         raise ValueError("Use interval >= 60 and supply --recipes with --audit-id")
+    if args.ota:
+        if args.recipes or args.audit_id:
+            raise ValueError("OTA monitoring is separate from rebuild recipes")
+        agent = gh_agent.Agent(args.config, core.GitHubClient(None))
+        cfg = gh_ota.configuration(args.ota, agent)
+        while True:
+            event = gh_ota.check(agent, cfg)
+            if args.once or event["changed"]:
+                print(json.dumps(event), flush=True)
+            if args.once:
+                return 0 if event["status"] == "VERIFIED" else 1
+            time.sleep(args.interval)
     agent = gh_agent.Agent(args.config, core.GitHubClient(core.resolve_github_token(None)))
     recipes = recipes_from(args.recipes)
     if args.audit_id:

@@ -2,14 +2,14 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Romk-a/gh-audit",
   "title": "gh-audit",
-  "description": "Review GitHub updates, risk-ranked diffs, tags and release assets against a local baseline.",
+  "description": "Review GitHub, Forgejo and Gitea diffs, tags and release assets against a local baseline.",
   "repository": {"url": "https://github.com/Romk-a/gh-audit", "source": "github"},
   "websiteUrl": "https://romk-a.github.io/gh-audit/",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "packages": [{
     "registryType": "pypi",
     "identifier": "gh-audit-mcp",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "transport": {"type": "stdio"},
     "packageArguments": [{"type": "positional", "value": "mcp"}]
   }]

@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: audit
-        uses: Romk-a/gh-audit@v1.2.0
+        uses: Romk-a/gh-audit@v1.3.0
         with:
           repository: pallets/click
           output: sarif

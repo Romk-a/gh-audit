@@ -4,6 +4,10 @@
 
 # gh-audit
 
+[Проверки Android](docs/evidence.md#android) сопоставляют APK с исходниками, локальными JAR и AAR, показывают места использования URL в DEX и признаки генерации классов. Для одного уровня зависимостей из POM включите `query_maven=true` и `query_transitive=true` вместе с `compare_source=true`. Команда `watch --ota` отдельно проверяет подписанный список обновлений формата InstaEclipse.
+
+С версии 1.3.0 для публичных проектов Forgejo и Gitea можно указать HTTPS-адрес или `host/owner/repo`. Например, `gh-audit-mcp check https://codeberg.org/forgejo/forgejo --json`. Для полного сравнения нужен Git. Формат `owner/repo` по-прежнему означает GitHub. [Ограничения](docs/installation.md#repository-hosts).
+
 [Сайт](https://romk-a.github.io/gh-audit/ru/) · [Подключение MCP](https://romk-a.github.io/gh-audit/mcp/) · [Пример проверки](https://romk-a.github.io/gh-audit/examples/) · [Релизы](https://github.com/Romk-a/gh-audit/releases)
 
 Быстрый старт через [PyPI](https://pypi.org/project/gh-audit-mcp/) с Python 3.11+ и [uv](https://docs.astral.sh/uv/)

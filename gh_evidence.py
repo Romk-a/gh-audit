@@ -190,7 +190,7 @@ class Evidence:
                     **gh_inventory.page(rows, offset, limit))
 
     def compare_versions(self, audit_id: str, previous_ids: list[str]) -> dict[str, Any]:
-        """Request direct GitHub comparisons from selected earlier audit SHAs to this target. Returns coverage per pair and leaves the approved baseline unchanged."""
+        """Request direct comparisons (local Git for Forgejo and Gitea) from selected earlier audit SHAs to this target. Returns coverage per pair and leaves the approved baseline unchanged."""
         if not isinstance(previous_ids, list) or not 1 <= len(previous_ids) <= 5:
             raise ValueError("Expected 1..5 audit IDs")
         target = self._report(audit_id, summary=True)
@@ -202,11 +202,14 @@ class Evidence:
             left, right = base["latest_sha"], target["latest_sha"]
             row = dict(base=left, target=right, audit_id=base["audit_id"])
             try:
-                payload = self.client.compare(target["repo"], left, right)
+                if core.is_github_repo(target["repo"]):
+                    payload = self.client.compare(target["repo"], left, right)
+                else:
+                    payload = self.cache.compare(target["repo"], left, right)
                 hits, urls, ips, _ = core.analyze_compare_payload(payload)
                 files = payload.get("files", [])
-                row.update(status=payload.get("status"), files=len(files), api_limit=len(files)>=300,
-                           missing_patches=sum(f.get("patch") is None for f in files),
+                row.update(status=payload.get("status"), files=len(files), api_limit=core.is_github_repo(target["repo"]) and len(files)>=300,
+                           missing_patches=sum(f.get("patch") is None and not f.get("patch_exclusion") for f in files),
                            categories=dict(Counter(h.category for h in hits)),
                            hosts=sorted({gh_inventory.domain(u) for u in urls} - {None})[:100], ips=ips[:100])
             except (core.GitHubError, OSError) as exc:
@@ -254,6 +257,10 @@ class Evidence:
                           names == assets.keys() and release.get("coverage", {}).get("digest_checked") == len(r["assets"])
                           and all(row.get("digest") == "verified" for row in assets.values())
                           and not release.get("warnings") and not gh_bundle.incomplete_checks(release))))
+        ota = self._checks(audit_id, "ota").get("latest")
+        if ota:
+            checks["ota_clear"] = ota["status"] == "VERIFIED" and not ota.get("candidates")
+            block |= ota["status"] in ("INVALID_SIGNATURE", "ROLLBACK", "SERIAL_CONFLICT", "BUILD_CONFLICT")
         if apk_targets:
             checks["apk_signatures"] = all(assets.get(name, {}).get("apk_signature") == "verified"
                                            for name in apk_targets)

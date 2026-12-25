@@ -39,40 +39,16 @@ from typing import Any
 
 import gh_review
 import gh_gradle
+from gh_providers import (
+    GITHUB_API, GitHubError, is_github_repo, normalize_repo_name, parse_repo_target,
+    provider_for, repo_api_base, repo_compare_url, repo_html_url, repo_remote_url, resolve_request,
+)
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "projects.json"
 DEFAULT_GIT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "gh-audit" / "repos"
-GITHUB_API = "https://api.github.com"
 USER_AGENT = "gh-release-audit/1.0"
 
-
-def normalize_repo_name(raw: str) -> str:
-    """Normalize 'owner/repo' or full GitHub URL into 'owner/repo'."""
-    text = raw.strip().rstrip("/")
-    if not text:
-        raise ValueError("Repository name cannot be empty.")
-    if "://" in text or text.lower().startswith("github.com/"):
-        if "://" not in text:
-            text = "https://" + text
-        parsed = urllib.parse.urlparse(text)
-        if parsed.netloc.lower() not in ("github.com", "www.github.com"):
-            raise ValueError(f"Unsupported host '{parsed.netloc}' (expected github.com).")
-        parts = [p for p in parsed.path.split("/") if p]
-        if len(parts) < 2:
-            raise ValueError(f"Invalid GitHub repository URL: {raw}")
-        owner, repo = parts[0], parts[1]
-    else:
-        parts = text.split("/")
-        if len(parts) != 2 or not parts[0] or not parts[1]:
-            raise ValueError(f"Expected 'owner/repo' or GitHub URL, got: {raw}")
-        owner, repo = parts[0], parts[1]
-
-    if repo.endswith(".git"):
-        repo = repo[:-4]
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
-        raise ValueError(f"Invalid repository identifier: {raw}")
-    return f"{owner}/{repo}"
 
 # ---------------------------------------------------------------------------
 # Terminal formatting
@@ -127,7 +103,7 @@ class ProjectEntry:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProjectEntry":
         return cls(
-            repo=data["repo"],
+            repo=normalize_repo_name(data["repo"]),
             track=data.get("track", "releases"),
             audited_tag=data.get("audited_tag"),
             audited_sha=data.get("audited_sha"),
@@ -896,12 +872,6 @@ def analyze_compare_payload(
 # ---------------------------------------------------------------------------
 
 
-class GitHubError(RuntimeError):
-    def __init__(self, message: str, status_code: int | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-
-
 class AssetDigestMismatch(GitHubError):
     """Downloaded bytes disagree with a known SHA-256."""
 
@@ -994,15 +964,9 @@ def observe_assets(client, repo, assets, *, cache=None, reuse=()):
             asset["hash_error"] = "Asset download byte budget exceeded"
         if asset.get("hash_error"):
             continue
-        item = dict(asset)
-        if type(item.get("id")) is int:
-            item["url"] = f"{client.api_base}/repos/{repo}/releases/assets/{item['id']}"
-        elif not (item.get("browser_download_url") or "").startswith(client.api_base + "/"):
-            asset["hash_error"] = "Missing GitHub asset ID"
-            continue
         try:
             budget.attempts -= 1
-            data = download_checked_asset(client, item, repo=repo, budget=budget,
+            data = download_checked_asset(client, asset, repo=repo, budget=budget,
                                           cache=cache if name in reuse else None)
             asset["local_sha256"] = "sha256:" + hashlib.sha256(data).hexdigest()
         except (GitHubError, OSError) as exc:
@@ -1064,7 +1028,12 @@ class GitHubClient:
         self.rate_remaining: str | None = None
         self._lock = threading.Lock()
 
-    def _headers(self, accept: str = "application/vnd.github+json") -> dict[str, str]:
+    def _headers(self, accept: str = "application/vnd.github+json", *, is_github: bool = True) -> dict[str, str]:
+        if not is_github:
+            return {
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            }
         headers = {
             "Accept": accept,
             "User-Agent": USER_AGENT,
@@ -1074,13 +1043,20 @@ class GitHubClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _resolve_request_url(self, path: str) -> tuple[str, bool]:
+        return resolve_request(path, self.api_base)
+
     def get_json(self, path: str) -> Any:
-        url = path if path.startswith("http") else f"{self.api_base}{path}"
-        req = urllib.request.Request(url, headers=self._headers())
+        url, is_gh = self._resolve_request_url(path)
+        headers = self._headers(is_github=is_gh)
+        token = headers.pop("Authorization", None)
+        req = urllib.request.Request(url, headers=headers)
+        if token:
+            req.add_unredirected_header("Authorization", token)
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 rem = resp.headers.get("X-RateLimit-Remaining")
-                if rem is not None:
+                if rem is not None and is_gh:
                     with self._lock:
                         self.rate_remaining = rem
                 return json.loads(resp.read().decode("utf-8"))
@@ -1090,12 +1066,13 @@ class GitHubClient:
                 msg = json.loads(body).get("message", body)
             except json.JSONDecodeError:
                 msg = body
-            if exc.code == 403 and "rate limit" in msg.lower():
+            label = "GitHub" if is_gh else "Forgejo/Gitea"
+            if is_gh and exc.code == 403 and "rate limit" in msg.lower():
                 raise GitHubError(
                     f"GitHub API rate limit exceeded ({msg}). Set GITHUB_TOKEN or login with `gh auth login`.",
                     status_code=exc.code,
                 ) from exc
-            raise GitHubError(f"GitHub API HTTP {exc.code} for {url}: {msg}", status_code=exc.code) from exc
+            raise GitHubError(f"{label} API HTTP {exc.code} for {url}: {msg}", status_code=exc.code) from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"Network error contacting {url}: {exc.reason}") from exc
 
@@ -1132,25 +1109,17 @@ class GitHubClient:
             raise GitHubError(f"Failed downloading {url}: {exc}") from exc
 
     def get_repo_info(self, repo: str) -> dict[str, Any]:
-        return self.get_json(f"/repos/{repo}")
+        info = self.get_json(f"/repos/{repo}")
+        host, owner_repo, is_gh = parse_repo_target(repo)
+        if not is_gh and isinstance(info, dict):
+            full_name = info.get("full_name") or owner_repo
+            if "/" in full_name and not full_name.lower().startswith(f"{host}/"):
+                info = {**info, "full_name": f"{host}/{full_name}"}
+        return info
 
     def resolve_ref_sha(self, repo: str, ref: str) -> str:
         """Resolve tag or branch name to its exact commit SHA (peeling annotated tags)."""
-        # Try tag ref first, then branches, then commits endpoint
-        for ref_kind in (f"tags/{urllib.parse.quote(ref, safe='/')}", f"heads/{urllib.parse.quote(ref, safe='/')}"):
-            try:
-                data = self.get_json(f"/repos/{repo}/git/ref/{ref_kind}")
-                obj = data["object"]
-                if obj["type"] == "tag":
-                    tag_obj = self.get_json(f"/repos/{repo}/git/tags/{obj['sha']}")
-                    while tag_obj.get("object", {}).get("type") == "tag":
-                        tag_obj = self.get_json(f"/repos/{repo}/git/tags/{tag_obj['object']['sha']}")
-                    return tag_obj["object"]["sha"]
-                return obj["sha"]
-            except GitHubError:
-                continue
-        commit = self.get_json(f"/repos/{repo}/commits/{urllib.parse.quote(ref, safe='/')}")
-        return commit["sha"]
+        return provider_for(repo).resolve(self, repo, ref)
 
     def get_release_assets_by_tag(self, repo: str, tag: str) -> dict[str, str]:
         """Fetch release asset fingerprints for a specific tag, returning {} if no GitHub Release exists."""
@@ -1212,7 +1181,7 @@ class GitHubClient:
                 "tag": t["name"],
                 "sha": sha,
                 "published_at": None,
-                "html_url": f"https://github.com/{entry.repo}/releases/tag/{t['name']}",
+                "html_url": repo_html_url(entry.repo, f"/releases/tag/{t['name']}"),
                 "body": "",
                 "assets": [],
                 "tarball_url": t.get("tarball_url"),
@@ -1222,15 +1191,20 @@ class GitHubClient:
 
         if entry.track.startswith("branch:"):
             branch = entry.track.split(":", 1)[1]
-            sha = self.resolve_ref_sha(entry.repo, branch)
+            sha = provider_for(entry.repo).branch(self, entry.repo, branch)
+            tarball_url = (
+                f"{self.api_base}/repos/{entry.repo}/tarball/{branch}"
+                if is_github_repo(entry.repo)
+                else repo_html_url(entry.repo, f"/archive/{urllib.parse.quote(branch, safe='/')}.tar.gz")
+            )
             return {
                 "tag": branch,
                 "sha": sha,
                 "published_at": None,
-                "html_url": f"https://github.com/{entry.repo}/tree/{branch}",
+                "html_url": provider_for(entry.repo).branch_url(entry.repo, branch),
                 "body": "",
                 "assets": [],
-                "tarball_url": f"{self.api_base}/repos/{entry.repo}/tarball/{branch}",
+                "tarball_url": tarball_url,
                 "author": None,
                 "prerelease": False,
             }
@@ -1243,7 +1217,7 @@ class GitHubClient:
     def get_tree_items(self, repo: str, sha: str) -> list[dict[str, Any]]:
         data = self.get_json(f"/repos/{repo}/git/trees/{sha}?recursive=1")
         if data.get("truncated"):
-            raise GitHubError(f"Git tree for {repo}@{sha[:8]} truncated by GitHub API")
+            raise GitHubError(f"Git tree for {repo}@{sha[:8]} truncated by repository API")
         if not isinstance(data.get("tree"), list):
             raise GitHubError("Malformed GitHub tree response")
         return [item for item in data["tree"] if item.get("type") == "blob"]
@@ -1284,7 +1258,7 @@ class LocalGitCache:
             return self._repo_locks.setdefault(repo.lower(), threading.Lock())
 
     def repo_dir(self, repo: str) -> Path:
-        return self.cache_dir / f"{repo.replace('/', '__')}.git"
+        return self.cache_dir / f"{repo.replace('/', '__').replace(':', '_port_')}.git"
 
     @staticmethod
     def _git_bin() -> str:
@@ -1336,7 +1310,7 @@ class LocalGitCache:
 
     def ensure_repo(self, repo: str, shas: list[str] | None = None, remote_url: str | None = None) -> Path:
         rdir = self.repo_dir(repo)
-        url = remote_url or f"{self.remote_base}/{repo}.git"
+        url = remote_url or repo_remote_url(repo, self.remote_base)
         git_bin = self._git_bin()
         git_env = self._git_env()
         with self._lock_for(repo):
@@ -1422,6 +1396,7 @@ class LocalGitCache:
         num_out = self._run_git(["-C", str(rdir), "diff", "--numstat", "-M", "-z", base_sha, head_sha])
 
         previous = {}
+        exclusions = {}
         status_map: dict[str, str] = {}
         code_to_status = {"A": "added", "M": "modified", "D": "removed", "R": "renamed", "C": "copied"}
         ns_toks = ns_out.split("\0")
@@ -1435,6 +1410,8 @@ class LocalGitCache:
                     break
                 fname = ns_toks[idx + 1]
                 previous[fname] = ns_toks[idx]
+                if code == "R100":
+                    exclusions[fname] = "unchanged_rename"
                 idx += 2
             else:
                 fname = ns_toks[idx] if idx < len(ns_toks) else ""
@@ -1459,6 +1436,8 @@ class LocalGitCache:
             dels = int(del_s) if del_s.isdigit() else 0
             if fname:
                 stats_map[fname] = (adds, dels)
+                if add_s == del_s == "-":
+                    exclusions[fname] = "binary"
 
         raw_diff = self._run_git(["-C", str(rdir), "diff", "-U3", "--no-color", base_sha, head_sha], timeout=180)
         patches_by_file = _split_git_diff_by_file(raw_diff)
@@ -1475,6 +1454,7 @@ class LocalGitCache:
                     "additions": adds,
                     "deletions": dels,
                     "patch": patches_by_file.get(fname),
+                    **({"patch_exclusion": exclusions[fname]} if fname in exclusions and fname not in patches_by_file else {}),
                 }
             )
 
@@ -1773,11 +1753,8 @@ def download_checked_asset(
         data = cache[cache_key]
         validate_asset_bytes(asset, data)
         return data
-    api_url = asset.get("url")
-    if isinstance(api_url, str) and api_url.startswith(client.api_base + "/"):
-        download_url = api_url
-    elif repo and type(asset.get("id")) is int and client.token:
-        download_url = f"{client.api_base}/repos/{repo}/releases/assets/{asset['id']}"
+    if repo:
+        download_url = provider_for(repo).asset_url(client, repo, asset)
     else:
         download_url = asset["browser_download_url"]
     data = client.download_bytes(download_url, budget=budget) if budget else client.download_bytes(download_url)
@@ -1941,6 +1918,9 @@ def verify_release_attestations(
 ) -> list[Finding]:
     """Verify binary/archive release assets against GitHub Sigstore attestations via `gh attestation verify`."""
     findings: list[Finding] = []
+    if not is_github_repo(repo):
+        return [Finding("INFO", "attestation-skipped", "<release-assets>", None,
+                        "GitHub attestations are unavailable for this provider")]
     gh_bin = shutil.which("gh")
     if not gh_bin:
         findings.append(
@@ -1955,7 +1935,7 @@ def verify_release_attestations(
     with tempfile.TemporaryDirectory(prefix="gh_audit_att_") as tmpdir:
         for asset in candidates:
             name = asset["name"]
-            if not asset.get("browser_download_url") and not asset.get("url"):
+            if type(asset.get("id")) is not int and not asset.get("browser_download_url") and not asset.get("url"):
                 continue
             target_path = Path(tmpdir) / ("asset-" + Path(name).name)
             try:
@@ -2381,11 +2361,15 @@ def _baseline(client, entry, sha, mode, cache, result):
     items = None
     use_git = mode is True
     if mode == "auto" and cache and shutil.which("git"):
-        items = client.get_tree_items(entry.repo, sha)
-        use_git = len(items) <= 500 and sum(
-            it.get("size") if isinstance(it.get("size"), int) else 262144
-            for it in items if Path(it["path"]).suffix.lower() not in BASELINE_SKIP_EXTS
-            and not is_lockfile(it["path"])) <= 20 * 1024**2
+        if not is_github_repo(entry.repo):
+            # Forgejo/Gitea /git/trees truncates at 1000 items; always prefer local git when available.
+            use_git = True
+        else:
+            items = client.get_tree_items(entry.repo, sha)
+            use_git = len(items) <= 500 and sum(
+                it.get("size") if isinstance(it.get("size"), int) else 262144
+                for it in items if Path(it["path"]).suffix.lower() not in BASELINE_SKIP_EXTS
+                and not is_lockfile(it["path"])) <= 20 * 1024**2
     if use_git:
         try:
             paths, files, _ = cache.collect_baseline_snapshot(entry.repo, sha, stats=stats)
@@ -2453,7 +2437,7 @@ def audit_project(
         "latest_tag": None,
         "latest_sha": None,
         "compare_url": None,
-        "diff_source": "github-api",
+        "diff_source": provider_for(entry.repo).source,
         "has_trusted_authors": bool(trusted_low),
         "findings": [],
         "added_urls": [],
@@ -2471,7 +2455,7 @@ def audit_project(
         repo_info = client.get_repo_info(entry.repo)
         if repo_info.get("archived"):
             result["findings"].append(
-                Finding("HIGH", "repo-archived", "<repo>", None, "Repository is ARCHIVED on GitHub").to_dict()
+                Finding("HIGH", "repo-archived", "<repo>", None, "Repository is ARCHIVED").to_dict()
             )
         canonical_name = repo_info.get("full_name", entry.repo)
         if canonical_name.lower() != entry.repo.lower():
@@ -2515,7 +2499,7 @@ def audit_project(
             if check_tarball:
                 reuse.update(a["name"] for a in archive_candidates(assets) if type(a.get("size")) is int
                              and 0 <= a["size"] <= 50 * 1024**2)
-            if verify_attestations and shutil.which("gh"):
+            if verify_attestations and is_github_repo(entry.repo) and shutil.which("gh"):
                 reuse.update(a["name"] for a in attestation_candidates(assets))
         latest = dict(latest, assets=observe_assets(client, entry.repo, assets, cache=asset_cache, reuse=reuse))
         for asset in latest["assets"]:
@@ -2688,15 +2672,22 @@ def audit_project(
         if result["status"] != "TAMPERED_TAG":
             result["status"] = "UPDATE"
 
-        result["compare_url"] = (
-            f"https://github.com/{entry.repo}/compare/{entry.audited_sha}...{latest['sha']}"
-        )
-        if local_git is True and git_cache is not None:
+        result["compare_url"] = repo_compare_url(entry.repo, entry.audited_sha, latest["sha"])
+        prefer_git = local_git == "auto" and not is_github_repo(entry.repo) and shutil.which("git")
+        if (local_git is True or prefer_git) and git_cache is not None:
             compare_data = git_cache.compare(entry.repo, entry.audited_sha, latest["sha"])
             result["diff_source"] = "local-git"
         else:
             compare_data = client.compare(entry.repo, entry.audited_sha, latest["sha"])
-            api_files = compare_data.get("files", [])
+            if not isinstance(compare_data, dict) or not isinstance(compare_data.get("files"), list):
+                result["coverage"] = dict(source=result["diff_source"], complete=False,
+                                          total_files=None, scanned_files=0)
+                raise GitHubError("Compare response lacks a file list. Retry with local Git.")
+            api_files = compare_data["files"]
+            if any(not isinstance(f, dict) or not isinstance(f.get("filename"), str) for f in api_files):
+                result["coverage"] = dict(source=result["diff_source"], complete=False,
+                                          total_files=len(api_files), scanned_files=0)
+                raise GitHubError("Unsupported compare file metadata. Retry with local Git.")
             if local_git == "auto" and git_cache is not None and shutil.which("git") and (
                 len(api_files) >= 300
                 or any(
@@ -2769,11 +2760,22 @@ def audit_project(
 
         changed = compare_data.get("files", [])
         missing = [f for f in changed if f.get("patch") is None]
-        binary = sum(Path(f["filename"]).suffix.lower() in (BINARY_EXTENSIONS | MEDIA_EXTENSIONS) for f in missing)
+        local = result["diff_source"].startswith("local-git")
+        unchanged = sum(local and f.get("patch_exclusion") == "unchanged_rename" for f in missing)
+        binary = sum(
+            f.get("patch_exclusion") == "binary" if local else
+            Path(f["filename"]).suffix.lower() in (BINARY_EXTENSIONS | MEDIA_EXTENSIONS)
+            for f in missing
+        )
+        failed = len(missing) - binary - unchanged
         capped = result["diff_source"] == "github-api" and len(changed) >= 300
         result["coverage"] = dict(source=result["diff_source"], total_files=len(changed),
-            scanned_files=len(changed)-len(missing), excluded_binary=binary, failed_files=len(missing)-binary,
-            truncated=capped, complete=not capped and len(missing) == binary)
+            scanned_files=len(changed)-len(missing), excluded_binary=binary, unchanged_renames=unchanged,
+            failed_files=failed, truncated=capped, complete=not capped and failed == 0)
+        if result["diff_source"] == "forgejo-api":
+            result["coverage"]["complete"] = False
+            result["findings"].append(Finding("INFO", "api-compare-partial", "<compare>", None,
+                "Forgejo/Gitea API cannot confirm complete patches and ancestry. Retry with local Git.").to_dict())
         findings, urls, ips, doc_urls = analyze_compare_payload(compare_data, entry.trusted_authors)
         if compare_data.get("status") in ("diverged", "behind"):
             findings.append(
@@ -2808,6 +2810,7 @@ def audit_project(
             {
                 "filename": f["filename"],
                 "status": f.get("status"),
+                **({"patch_exclusion": f["patch_exclusion"]} if result["diff_source"].startswith("local-git") and "patch_exclusion" in f else {}),
                 **({"previous_filename": f["previous_filename"]} if f.get("previous_filename") else {}),
                 "additions": f.get("additions", 0),
                 "deletions": f.get("deletions", 0),
@@ -2965,6 +2968,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_tracked_ref(client, entry, ref):
+    if entry.track == f"branch:{ref}":
+        return provider_for(entry.repo).branch(client, entry.repo, ref)
+    return client.resolve_ref_sha(entry.repo, ref)
+
+
 def resolve_track(client, repo, track):
     if track == "auto":
         metadata = client.get_repo_info(repo)
@@ -3044,7 +3053,7 @@ def cmd_add(args: argparse.Namespace, client: GitHubClient) -> int:
     )
 
     if args.tag:
-        sha = client.resolve_ref_sha(entry.repo, args.tag)
+        sha = resolve_tracked_ref(client, entry, args.tag)
         entry.audited_tag = args.tag
         entry.audited_sha = sha
         entry.audited_at = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -3137,7 +3146,7 @@ def _approve_review(
         return False
 
     if entry.audited_tag and entry.audited_sha and entry.track != f"branch:{entry.audited_tag}":
-        if client.resolve_ref_sha(entry.repo, entry.audited_tag) != entry.audited_sha:
+        if resolve_tracked_ref(client, entry, entry.audited_tag) != entry.audited_sha:
             print(
                 "Previously audited tag moved (TAMPERED_TAG). "
                 "Inspect via check; re-pin only via remove + add --tag after manual verification.",
@@ -3631,7 +3640,7 @@ def _add_project_wizard(
     cache: dict[str, dict[str, Any]],
     check_tarball: bool,
 ) -> None:
-    raw_repo = input("GitHub проект (owner/repo или URL): ").strip()
+    raw_repo = input("Проект (owner/repo или URL): ").strip()
     if not raw_repo:
         print("Отменено.")
         return
@@ -3684,7 +3693,7 @@ def _add_project_wizard(
             if not ref:
                 print("Тег не указан, отмена.")
                 return
-            sha = client.resolve_ref_sha(repo_name, ref)
+            sha = resolve_tracked_ref(client, entry, ref)
             entry.audited_tag = ref
             entry.audited_sha = sha
             entry.audited_at = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -3849,7 +3858,7 @@ def run_interactive(args: argparse.Namespace, client: GitHubClient, c: Color) ->
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gh_audit.py",
-        description="Audit GitHub release diffs from your verified commit SHA to latest release. "
+        description="Audit GitHub, Forgejo and Gitea release diffs from your verified commit SHA to latest release. "
         "Run without subcommands for interactive CLI dashboard.",
     )
     parser.add_argument("-c", "--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
@@ -3874,7 +3883,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Create empty projects.json")
     p_init.add_argument("--force", action="store_true")
 
-    p_add = sub.add_parser("add", help="Add a GitHub repo to track")
+    p_add = sub.add_parser("add", help="Track owner/repo or a GitHub, Forgejo or Gitea URL")
     p_add.add_argument("repo", help="owner/repo")
     p_add.add_argument("--tag", default=None, help="Already-audited tag/ref to pin as baseline")
     p_add.add_argument("--baseline-latest", action="store_true", help="Pin current latest release as audited baseline")
