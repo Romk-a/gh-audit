@@ -22,8 +22,18 @@ URL = "https://romk-a.github.io/gh-audit/"
 REPO = "https://github.com/Romk-a/gh-audit"
 VERSION = json.loads((ROOT/"server.json").read_text())["version"]
 NAV = {"":"Overview", "quickstart":"Quick start", "installation":"Install", "mcp":"MCP clients",
-       "skills":"Skills", "examples":"Examples", "api":"API", "comparisons":"Compare",
+       "skills":"Skills", "android":"Android", "examples":"Examples", "api":"API", "comparisons":"Compare",
        "security-model":"Security", "ru":"Русский"}
+SUMMARY = ("Review GitHub, Forgejo and Gitea updates locally. Check release files and trace Android "
+           "APK classes and URLs to libraries with the CLI or MCP server.")
+FEATURES = [
+    ("examples/", "Code review", "Follow a flagged change through a real diff and see why a reviewer dismissed it."),
+    ("quickstart/#release-integrity", "Release integrity", "Check whether a tag moved or a download changed under the same name."),
+    ("android/", "Android analysis", "Compare DEX classes and manifest permissions with pinned source and libraries."),
+    ("android/#network-inventory", "Network inventory", "Find the method or field that contains a URL and check its library origin."),
+    ("quickstart/#monitoring", "Continuous monitoring", "Watch tracked projects or check a signed Android OTA feed separately."),
+    ("mcp/", "AI integration", "Connect your MCP client and request evidence from a saved audit."),
+]
 CLIENTS = {
     "codex": ("Codex", "https://developers.openai.com/codex/mcp/", "codex mcp add gh-audit -- gh-audit-mcp mcp"),
     "claude-code": ("Claude Code", "https://code.claude.com/docs/en/mcp", "claude mcp add --transport stdio gh-audit -- gh-audit-mcp mcp"),
@@ -47,13 +57,17 @@ def client_doc(slug, name, url, method):
         else:
             config = {"mcpServers":{"gh-audit":cmd}}
         body = f"Merge this entry into `{method}`. Preserve any existing servers.\n\n```json\n{json.dumps(config,indent=2)}\n```"
-    return f"""# Review GitHub updates with {name}
+    return f"""# Review repository updates with {name}
+
+Use {name} to review GitHub, Forgejo and Gitea updates, inspect release files and trace Android APK classes and URLs.
 
 [Install gh-audit](../../installation/) and run `gh-audit-mcp add pallets/click` once. Use a trusted workspace.
 
 {body}
 
 Restart {name}. Ask it to call get_capabilities, list_projects and audit_project for pallets/click. Request coverage and evidence before deciding whether to update. Leave approvals disabled. If the executable cannot be found, use its absolute path.
+
+For a public Forgejo or Gitea project, use [host/owner/repo](../../installation/#repository-hosts) in place of `pallets/click`. For an APK, request [a source comparison](../../android/) using the same audit ID.
 
 [Client documentation]({url}) · [MCP configuration](../../mcp/)
 """
@@ -63,11 +77,11 @@ def build():
     OUT.mkdir(exist_ok=True)
     for name in ("demo.gif", "demo.png", "example.json", "site.css"):
         shutil.copyfile(DOCS/name, OUT/name)
-    pages = {"":"""# Before you update, know what changed.
+    pages = {"":f"""# Before you update, know what changed.
 
-Compare a GitHub release with the commit you reviewed. Inspect a removed guard, a new network destination or a replaced download before you install.
+{SUMMARY}
 
-[Try it locally](quickstart/) · [Connect an AI agent](mcp/)
+[Quick start](quickstart/) · [Inspect an APK](android/) · [MCP setup](mcp/)
 
 ## Try it with uv
 
@@ -81,7 +95,7 @@ The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-aud
         if key and key != "api":
             source = (DOCS/f"{key}.md").read_text()
             # Keep source links navigable in GitHub as well as on Pages.
-            source = re.sub(r"\]\(([a-z-]+)\.md\)", r"](../\1/)", source)
+            source = re.sub(r"\]\(([a-z-]+)\.md(#[a-z0-9-]+)?\)", r"](../\1/\2)", source)
             pages[key] = re.sub(r"\]\((demo\.png|example\.json)\)", r"](../\1)", source)
     for slug,(name,url,method) in CLIENTS.items():
         pages["integrations/"+slug] = client_doc(slug, name, url, method)
@@ -104,7 +118,7 @@ The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-aud
             api += f"- `{key}` — {text}\n"
     pages["api"] = api
     (OUT/"tools.json").write_text(json.dumps(tools, ensure_ascii=False, indent=2))
-    index = "# gh-audit\n\n> Local GitHub release review CLI and MCP server.\n\n## Documentation\n\n"
+    index = f"# gh-audit\n\n> {SUMMARY}\n\n## Documentation\n\n"
     full = []
     sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
     for route, raw in pages.items():
@@ -116,21 +130,27 @@ The first run downloads [gh-audit-mcp from PyPI](https://pypi.org/project/gh-aud
         index += f"- [{title}]({absolute})\n"
         # Combined Markdown has no per-page base URL.
         expanded = re.sub(r"\]\(([^)\s]+)\)", lambda m: "]("+urljoin(absolute, m[1])+")", raw)
+        if not route:
+            expanded += "".join(f"\n- [{label}]({urljoin(URL, link)}) — {detail}" for link, label, detail in FEATURES)
         full.append(absolute+"\n\n"+expanded)
         ET.SubElement(ET.SubElement(sitemap,"url"), "loc").text = absolute
         language = "ru" if route == "ru" else "en"
         nav = "".join(f'<a href="{prefix}{k + "/" if k else ""}" class="{"active" if k==route else ""}">{v}</a>'
                       for k,v in NAV.items())
         content = markdown.markdown(raw, extensions=["fenced_code", "tables", "toc"])
-        summary = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", raw.split("\n\n")[1])
+        intro = next((part for part in raw.split("\n\n")[1:] if not part.startswith(("#", "```", "|"))), title)
+        summary = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", intro)
         desc = escape(re.sub(r"[#`*]", "", summary)[:150])
         schema = json.dumps({"@context":"https://schema.org","@type":["SoftwareSourceCode","SoftwareApplication"],
                              "name":"gh-audit","programmingLanguage":"Python","applicationCategory":"DeveloperApplication",
+                             "description":SUMMARY, "featureList":[label for _, label, _ in FEATURES],
                              "softwareVersion":VERSION, "codeRepository":REPO,"url":URL,"license":REPO+"/blob/main/LICENSE"})
         if not route:
             content = f'<div class="hero"><section>{content}</section><a href="examples/"><img src="demo.png" alt="Offline check showing a removed guard and a changed release hash"></a></div>'
-            content += '<div class="cards">' + "".join(f'<a href="{k}/"><small>0{i}</small><h2>{label}</h2>{detail} →</a>'
-                for i,(k,label,detail) in enumerate([("examples","Inspect a diff","See a real false positive"),("mcp","Connect a client","Find your configuration"),("security-model","Check coverage","Understand the limits")],1)) + '</div>'
+            content += '<div class="cards">' + "".join(
+                f'<a href="{link}"><small>{i:02} <span aria-hidden="true">→</span></small>'
+                f'<h2>{label}</h2>{detail}</a>'
+                for i, (link, label, detail) in enumerate(FEATURES, 1)) + '</div>'
         (folder/"index.html").write_text(f"""<!doctype html><html lang="{language}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} | gh-audit</title><link rel="canonical" href="{absolute}">

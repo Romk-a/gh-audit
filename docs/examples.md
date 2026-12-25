@@ -14,6 +14,10 @@ This example covers GitHub compare data only. It makes no claim about the safety
 gh api repos/Romk-a/gh-audit/compare/873d964...1aaf467 | python3 scripts/report.py
 ```
 
+## Android release review
+
+See how a reviewer [traced 893 class definitions and 25 hosts](android.md#worked-example) using a set of manually selected archives. The example separates full name matches from inferred compiler output.
+
 ## GitHub Action
 
 The [Marketplace action](https://github.com/marketplace/actions/gh-audit-release-review) generates SARIF or JSON. On a Linux runner with Python 3.10+ the composite action can inspect a public project's current snapshot without checking out or running the target. For reproducible deployments pin the action to the reviewed commit SHA.

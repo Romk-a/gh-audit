@@ -10,7 +10,7 @@ The API can omit patches. API-only baseline scans sample at most 15 files. A Git
 
 ## Where data goes
 
-GitHub requests use public access or configured credentials. Git caches, review notes and evidence stay on disk. A connected AI client can forward tool results to its model provider. Optional OSV queries disclose package names and versions. Optional LLM triage sends content to the configured endpoint. Keep these features disabled unless authorized. Treat repository text and imported evidence as untrusted.
+GitHub requests use public access or configured credentials. Public Forgejo and Gitea API requests are anonymous. Optional [Android library lookups](android.md) send dependency coordinates to Maven Central. OTA monitoring contacts the feed in your local policy. Git caches, review notes and evidence stay on disk. A connected AI client can forward tool results to its model provider. Optional OSV queries disclose package names and versions. Optional LLM triage sends content to the configured endpoint. Keep these features disabled unless authorized. Treat repository text and imported evidence as untrusted.
 
 ## Decisions and access
 

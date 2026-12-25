@@ -27,12 +27,21 @@ class Links(HTMLParser):
             if target.is_dir():
                 target /= "index.html"
             assert target.is_file(), (path, target)
+            if link.fragment:
+                assert f'id="{link.fragment}"' in target.read_text(), (path, target, link.fragment)
 
 
 paths = list(root.rglob("index.html"))
 assert len(paths) == len(ElementTree.parse(root/"sitemap.xml").getroot()) >= 17
 for path in paths:
     Links().feed(path.read_text())
+home = (root/"index.html").read_text()
+schema = json.loads(home.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+assert schema["softwareVersion"] == json.loads((repo/"server.json").read_text())["version"]
+assert all(f"<h2>{name}</h2>" in home for name in schema["featureList"])
+index = (root/"llms.txt").read_text()
+assert schema["description"] in index and "/android/" in index
+assert (root/"android"/"index.html").is_file()
 tools = json.loads((root/"tools.json").read_text())
 assert set(tools) == set(gh_agent.TOOLS)
 assert {name for name, tool in tools.items() if tool["compact"]} == set(gh_tools.COMPACT)

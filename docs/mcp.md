@@ -36,7 +36,7 @@ Use the default `--profile full` for the complete default tool set, including re
 | Resume a saved review | `get_review_summary` opens the compact overview | `get_audit_report` consolidates checks, coverage and limitations |
 | Trace a finding | `get_findings` lists scanner signals | `get_review_notes` reads human assessments |
 | Inspect a change | `get_changed_files` ranks paths | `get_diffs` pages through patches, `get_file_diff` reads one path |
-| Read source | `get_source_files` reads stored snapshots or patches by default | `get_file_content` requests a pinned full file from GitHub |
+| Read source | `get_source_files` reads stored snapshots or patches by default | `get_file_content` requests a pinned full file from the repository host |
 | Check release integrity | `get_assets` lists files and metadata | `verify_release` checks one file, `verify_release_bundle` checks the release |
 | Compare artifacts | `compare_releases` compares two named archives | `get_asset_hashes` reads local observations |
 

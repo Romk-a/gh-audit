@@ -23,3 +23,10 @@ pre,code{font:15px/1.55 ui-monospace,monospace;color:#cae2ff}
 pre{overflow:auto;background:#102234;border-radius:10px;padding:16px 20px}
 table{display:block;overflow:auto;border-collapse:collapse}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--line);min-width:135px}
 @media(max-width:900px){.hero,.cards{display:block}.cards a{display:block;margin-bottom:12px}nav{gap:7px 15px}.hero{margin:45px 0}img{margin-top:12px}.article{margin-top:38px}}
+.cards small{display:flex;justify-content:space-between;color:var(--green)}
+.cards a{color:var(--text)}
+.cards a:is(:hover,:focus-visible){border-color:var(--green);text-decoration:none}
+.cards a:is(:hover,:focus-visible) h2{color:var(--green)}
+.hero section,.hero>a{min-width:0}
+:target{scroll-margin-top:24px}
+@media(min-width:641px) and (max-width:1000px){.cards{display:grid;grid-template-columns:repeat(2,1fr)}.cards a{margin:0}}
