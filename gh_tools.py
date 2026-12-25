@@ -61,6 +61,7 @@ COMMON = {
     "exclude_boilerplate": "When true, omit localization files (assets/lang/*.json, locales) and schema/doc boilerplate hosts.",
     "hosts_only": "When true, omit rows without a parsed hostname (such as generic dynamic method calls).",
     "compare_base": "When true on an UPDATE, also compare matching base and target APKs (signer, permissions, components).",
+    "compare_source": "When true, compare compiled APK DEX strings, classes, permissions and exported components against pinned target source in local Git cache.",
     "kinds": "Comma-separated build, code, lockfile, test, doc or all.",
     "context_lines": f"Unchanged lines around each change or match, 0–{MAX_CONTEXT}.",
     "min_risk_score": "Include files at or above this nonnegative risk score.",

@@ -15,6 +15,7 @@ import gh_audit as core
 import gh_review
 import gh_dependencies
 import gh_gradle
+import gh_apk_diff
 import gh_bundle
 import gh_tools
 
@@ -331,12 +332,13 @@ class Inventory:
 
     def verify_release_bundle(self, audit_id: str, verify_hashes: bool = True, verify_signatures: bool = True,
                               verify_attestations: bool = True, compare_embedded_binaries: bool = True,
-                              inspect_installers: bool = True, compare_base: bool = False) -> dict[str, Any]:
-        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. Set compare_base=true to diff matching base vs target APKs."""
+                              inspect_installers: bool = True, compare_base: bool = False,
+                              compare_source: bool = False) -> dict[str, Any]:
+        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. Set compare_base=true to diff base/target APKs or compare_source=true for source-vs-APK checks."""
         if verify_hashes is not True:
             raise ValueError("Digest checks cannot be disabled")
-        if type(compare_base) is not bool:
-            raise ValueError("Expected boolean compare_base")
+        if type(compare_base) is not bool or type(compare_source) is not bool:
+            raise ValueError("Expected boolean compare_base and compare_source")
         report = self._report(audit_id)
         try:
             assets = self._assets(report, "target")
@@ -374,6 +376,41 @@ class Inventory:
             except (ValueError, RuntimeError, OSError) as exc:
                 data.setdefault("warnings", []).append(f"base APK comparison failed: {type(exc).__name__}")
             data["base_comparisons"] = base_comparisons
+        if compare_source:
+            source_comparisons = {}
+            rdir = self.cache.repo_dir(report["repo"])
+            sha = report.get("latest_sha")
+            if not (rdir.is_dir() and sha):
+                data.setdefault("warnings", []).append("source-vs-APK comparison skipped: local git cache unavailable")
+            else:
+                import tempfile
+                deps_data = self._checks(audit_id, "deps").get("latest")
+                if not deps_data:
+                    try:
+                        deps_data = gh_dependencies.analyze(self, report, query_osv=False)
+                        self._save_checks(audit_id, "deps", {"latest": deps_data})
+                    except (ValueError, RuntimeError, OSError, core.GitHubError):
+                        deps_data = {}
+                declared = [p.get("name", "") for p in (deps_data.get("packages") or []) if p.get("name")]
+                src_facts = gh_apk_diff.source_facts_from_git(rdir, sha)
+                for a in assets:
+                    name = a["name"]
+                    if not name.lower().endswith(".apk"):
+                        continue
+                    try:
+                        raw_apk = core.download_checked_asset(
+                            self.client, dict(a, url=f"{self.client.api_base}/repos/{report['repo']}/releases/assets/{a['id']}"),
+                            repo=report["repo"],
+                        )
+                        with tempfile.TemporaryDirectory() as tmp:
+                            apk_file = Path(tmp) / name
+                            apk_file.write_bytes(raw_apk)
+                            meta = data.get("assets", {}).get(name) or gh_bundle.apk_metadata(apk_file)
+                            apk_facts = gh_apk_diff.extract_apk_facts(apk_file, meta)
+                            source_comparisons[name] = gh_apk_diff.compare_apk_to_source(apk_facts, src_facts, declared)
+                    except (ValueError, RuntimeError, OSError, core.GitHubError) as exc:
+                        data.setdefault("warnings", []).append(f"source-vs-APK failed for {name}: {type(exc).__name__}")
+            data["source_comparisons"] = source_comparisons
         self._save_checks(audit_id, "bundle", {"latest": data})
         return data
 

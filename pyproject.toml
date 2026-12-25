@@ -31,5 +31,5 @@ gh-audit-mcp = "gh_launch:main"
 
 [tool.setuptools]
 include-package-data = false
-py-modules = ["gh_agent", "gh_analysis", "gh_audit", "gh_axml", "gh_bundle", "gh_dependencies", "gh_evidence",
+py-modules = ["gh_agent", "gh_analysis", "gh_apk_diff", "gh_audit", "gh_axml", "gh_bundle", "gh_dependencies", "gh_evidence",
               "gh_gradle", "gh_inventory", "gh_jvm", "gh_journal", "gh_launch", "gh_management", "gh_rebuild", "gh_review", "gh_tools", "gh_watch"]
