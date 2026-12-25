@@ -329,7 +329,7 @@ LOCKFILE_NAMES = {
 DOC_OR_TEST_PATH_RE = re.compile(
     r"(^|/)(docs?|tests?|__tests__|spec|examples?|fixtures?)/|"
     r"(^|/)(README|CHANGELOG|HISTORY|CONTRIBUTING|LICENSE)(\.(md|rst|txt|adoc))?$|"
-    r"(_test\.(py|go)|\.test\.(js|ts|jsx|tsx)|\.spec\.(js|ts)|"
+    r"((^|/)test_[^/]+\.py|_test\.(py|go)|\.test\.(js|ts|jsx|tsx)|\.spec\.(js|ts)|"
     r"\.(md|rst|txt))$",
     re.IGNORECASE,
 )
@@ -350,6 +350,19 @@ URL_RE = re.compile(r"https?://[^\s'\"`<>)\]]+")
 RAW_IP_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 BENIGN_IPS = {"127.0.0.1", "0.0.0.0", "255.255.255.255", "192.0.2.1"}
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _clean_url(raw: str) -> str | None:
+    """Strip trailing punctuation and reject placeholder/broken URLs without a valid host."""
+    cleaned = raw.rstrip(".,;:")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return None
+    host = parsed.hostname
+    if not host or any(ch in host for ch in ("{", "}", "\\")):
+        return None
+    return cleaned
 
 
 DOC_ONLY_PATH_RE = re.compile(
@@ -561,6 +574,39 @@ def _doc_line_kind(line: str) -> str:
     return "unknown"
 
 
+def _is_comment_line(filename: str, stripped: str) -> bool:
+    """Return True when a stripped line is a single-line or block/Javadoc comment."""
+    suffix = Path(filename).suffix.lower()
+    if suffix in {".ps1", ".psm1", ".sh", ".bash", ".zsh", ".py", ".pyi", ".yml", ".yaml", ".properties", ".toml"}:
+        return stripped.removeprefix("\ufeff").lstrip().startswith("#")
+    if suffix in {".java", ".kt", ".kts", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".gradle", ".groovy"}:
+        return stripped.startswith(("//", "/*", "*/")) or stripped == "*" or stripped.startswith("* ")
+    return False
+
+
+_VERSION_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:version(?:Name|Code|Str)?|ver|maxTestedVersion|minVersion|targetVersion|since|release|changelog|api_level)\b"
+)
+
+
+_PACKAGE_ID_RE = re.compile(r"""["'](?:com|org|net|io|app|me|de|ru|uz|tw|xyz|top|ua|ir|it|fork|nu)\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+["']""")
+
+
+def _is_version_like_ip(text: str, start: int, end: int) -> bool:
+    """Return True when an IPv4-shaped match sits in an obvious software-version context."""
+    before = text[max(0, start - 40):start]
+    after = text[end:end + 24]
+    if re.search(r"(?i)\b(?:https?://|host|ip|addr|server|proxy|endpoint|connect|socket|bind)\b", before):
+        return False
+    if re.search(r"(?:^|[\s\"'(=:])[vV]$", before):
+        return True
+    if _VERSION_CONTEXT_RE.search(before) or _VERSION_CONTEXT_RE.search(after):
+        return True
+    if _PACKAGE_ID_RE.search(text):
+        return True
+    return False
+
+
 def _scan_code_lines(
     filename: str,
     lines: list[tuple[int, str]],
@@ -597,13 +643,16 @@ def _scan_code_lines(
         zw_re = ZERO_WIDTH_STRICT_RE if l10n else ZERO_WIDTH_RE
         zw_match = zw_re.search(text)
         if zw_match and not (line_no == 1 and zw_match.start() == 0 and text.startswith("\ufeff")):
+            strict_zw = bool(ZERO_WIDTH_STRICT_RE.search(text))
+            zw_sev = "INFO" if (doc_or_test and not strict_zw) else "HIGH"
+            zw_prefix = "[doc/test] " if (doc_or_test and not strict_zw) else ""
             findings.append(
                 Finding(
-                    severity="HIGH",
+                    severity=zw_sev,
                     category="zero-width-stealth",
                     file=filename,
                     line_num=line_no,
-                    message="Zero-width / invisible Unicode character detected",
+                    message=f"{zw_prefix}Zero-width / invisible Unicode character detected",
                     snippet=repr(stripped[:120]),
                 )
             )
@@ -631,6 +680,7 @@ def _scan_code_lines(
             presentation = (l10n or filename.endswith(".css") or re.search(r"/[a-z]{2}-[A-Z]{2}\.json$", filename) or
                             (filename.endswith((".jsx", ".tsx")) and stripped.startswith("<")) or
                             (stripped.startswith("writeFileSync(") and "README.txt" in stripped) or
+                            re.match(r'\.keywords\s*\("[^"]+"\)', stripped) or
                             re.match(r"(?:const HELP: &str = |<[^>]+(?:className|style)=)", stripped))
             active = re.search(r"(?i)eval\(|exec\(|atob\(|javascript:|https?://|base64|[A-Za-z0-9+/]{300}", text)
             sev = "INFO" if doc_or_test or (presentation and not active) else "HIGH"
@@ -648,16 +698,16 @@ def _scan_code_lines(
                 )
             )
 
-        comment = (Path(filename).suffix.lower() in {".ps1", ".psm1", ".sh", ".bash", ".zsh"}
-                   and stripped.removeprefix("\ufeff").lstrip().startswith("#"))
+        comment = _is_comment_line(filename, stripped)
         for sev, cat, rule_re, msg in ADDED_LINE_RULES:
             if rule_re.search(text):
                 example = comment and cat in {"pipe-to-shell", "powershell-exec", "powershell-evasion",
-                                              "dynamic-eval-exec", "encoded-exec-chain"}
+                                              "dynamic-eval-exec", "encoded-exec-chain",
+                                              "jvm-dynamic-code-load", "credential-path"}
                 informational = ((cat == "credential-path" and (l10n or stripped.startswith(("//", "#", "/*", 'return Err("'))))
                                  or (cat == "npm-lifecycle-hook" and (l10n or re.search(r"/[a-z]{2}-[A-Z]{2}\.json$", filename))))
                 eff_sev = "INFO" if doc_or_test or example or informational else sev
-                eff_msg = f"[doc/test] {msg}" if doc_or_test else f"[comment] {msg}" if comment else msg
+                eff_msg = f"[doc/test] {msg}" if doc_or_test else f"[comment] {msg}" if example else msg
                 findings.append(
                     Finding(
                         severity=eff_sev,
@@ -671,10 +721,13 @@ def _scan_code_lines(
 
         target_urls = seen_doc_urls if (doc_or_test and seen_doc_urls is not None) else seen_urls
         for u in URL_RE.findall(text):
-            target_urls.setdefault(u.rstrip(".,;:"), None)
+            clean_u = _clean_url(u)
+            if clean_u:
+                target_urls.setdefault(clean_u, None)
         if not doc_or_test:
-            for ip in RAW_IP_RE.findall(text):
-                if ip not in BENIGN_IPS and not ip.startswith("127."):
+            for ip_m in RAW_IP_RE.finditer(text):
+                ip = ip_m.group(0)
+                if ip not in BENIGN_IPS and not ip.startswith("127.") and not _is_version_like_ip(text, ip_m.start(), ip_m.end()):
                     seen_ips.setdefault(ip, None)
 
 

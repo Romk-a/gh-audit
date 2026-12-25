@@ -537,3 +537,146 @@ both = ["lib", "example-api"]
             result, = gh_watch.run_recipes(self.agent, key, [recipe])
         self.assertEqual(result["outcome"], "match")
         self.assertEqual(result["expected"], "sha256:"+digest)
+
+
+class NoiseAndFilterTests(unittest.TestCase):
+    def test_comment_and_javadoc_downgrade(self):
+        findings, urls, ips, _ = [], {}, {}, {}
+        core._scan_code_lines(
+            "app/src/main/java/Demo.java",
+            [
+                (1, "* Mention of InMemoryDexClassLoader and local state in Javadoc"),
+                (2, "new InMemoryDexClassLoader(buf, parent);"),
+            ],
+            findings, urls, ips,
+        )
+        by_line = {f.line_num: f for f in findings if f.category == "jvm-dynamic-code-load"}
+        self.assertEqual(by_line[1].severity, "INFO")
+        self.assertTrue(by_line[1].message.startswith("[comment]"))
+        self.assertEqual(by_line[2].severity, "HIGH")
+
+    def test_zero_width_zwj_in_tests_downgraded_strict_kept(self):
+        findings, urls, ips = [], {}, {}
+        core._scan_code_lines(
+            "app/src/test/java/EmojiTest.java",
+            [
+                (1, 'String f = "a\u200db";'),
+                (2, 'String s = "a\u200bb";'),
+            ],
+            findings, urls, ips,
+        )
+        by_line = {f.line_num: f for f in findings if f.category == "zero-width-stealth"}
+        self.assertEqual(by_line[1].severity, "INFO")
+        self.assertEqual(by_line[2].severity, "HIGH")
+
+    def test_long_keywords_literal_downgraded(self):
+        findings, urls, ips = [], {}, {}
+        long_kw = '.keywords("' + ("holiday snow " * 60) + '")'
+        core._scan_code_lines("Design.java", [(1, long_kw)], findings, urls, ips)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].category, "long-obfuscated-line")
+        self.assertEqual(findings[0].severity, "INFO")
+
+    def test_version_like_ips_filtered(self):
+        findings, urls, ips = [], {}, {}
+        core._scan_code_lines(
+            "Clients.java",
+            [
+                (1, 'String maxTestedVersion = "13.4.7.0";'),
+                (2, 'String url = "http://203.0.113.5/api";'),
+            ],
+            findings, urls, ips,
+        )
+        self.assertNotIn("13.4.7.0", ips)
+        self.assertIn("203.0.113.5", ips)
+
+    def test_supply_unpinned_pip_and_gradle_git_clone(self):
+        wf = "@@ -0,0 +1,3 @@\n+pip install --quiet telethon cryptg\n+pip install requests==2.32.0\n+pip install -r requirements.txt\n"
+        rows = list(gh_inventory.inventory(".github/workflows/ci.yml", wf, False, "supply"))
+        pip_rows = [r for r in rows if r["category"] == "unpinned-pip-install"]
+        self.assertEqual(len(pip_rows), 1)
+        self.assertEqual(pip_rows[0]["packages"], ["telethon", "cryptg"])
+
+        gr = '@@ -0,0 +1,1 @@\n+commandLine "git", "clone", "--depth", "1", "https://github.com/LSPosed/LSPlant.git"\n'
+        grows = list(gh_inventory.inventory("embedded/native/build.gradle", gr, False, "supply"))
+        self.assertTrue(any(r["category"] == "git-dependency-clone" for r in grows))
+
+    def test_get_findings_side_category_exclude_moved_and_network_boilerplate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "projects.json"
+            cfg.write_text(json.dumps({"projects": [{"repo": "acme/demo", "track": "releases", "audited_tag": "v1.0", "audited_sha": "a" * 40}]}))
+            agent = gh_agent.Agent(cfg, Mock())
+            report = {
+                "repo": "acme/demo", "status": "UPDATE",
+                "audited_tag": "v1.0", "audited_sha": "a" * 40,
+                "latest_tag": "v2.0", "latest_sha": "b" * 40,
+                "diff_source": "github-api", "review_id": "rev1", "error": None,
+                "files_summary": [], "assets": [], "commits": [],
+                "findings": [
+                    {"severity": "HIGH", "category": "rollback-removed", "file": "Old.java", "line_num": 1,
+                     "message": "Review removed line (base): rollback-removed; possible move to New.java:1", "side": "base"},
+                    {"severity": "HIGH", "category": "security-check-removed", "file": "Old.java", "line_num": 2,
+                     "message": "Review removed line (base): security-check-removed", "side": "base"},
+                    {"severity": "HIGH", "category": "jvm-dynamic-code-load", "file": "New.java", "line_num": 5,
+                     "message": "JVM/Android dynamic class or DEX loader added", "snippet": "new InMemoryDexClassLoader()"},
+                ],
+            }
+            raw = {
+                "app/src/main/assets/lang/en.json": '@@ -0,0 +1,1 @@\n+"k": "https://example.com/a"\n',
+                "app/src/main/java/Api.java": '@@ -0,0 +1,2 @@\n+String a = "http://schemas.android.com/apk/res/android";\n+String b = "https://api.service.example/v1";\n',
+            }
+            aid = agent.db.save(report, raw)["audit_id"]
+            self.assertEqual(agent.get_findings(aid, side="target")["total"], 1)
+            self.assertEqual(agent.get_findings(aid, side="base", exclude_moved=True)["total"], 1)
+            self.assertEqual(agent.get_findings(aid, category="jvm-dynamic-code-load")["total"], 1)
+            all_net = agent.get_network_inventory(aid, exclude_boilerplate=False)
+            clean_net = agent.get_network_inventory(aid, exclude_boilerplate=True)
+            self.assertEqual(all_net["total"], 3)
+            self.assertEqual(clean_net["total"], 1)
+            self.assertEqual(clean_net["items"][0]["host"], "api.service.example")
+
+    def test_test_py_classification_clean_url_package_ip_and_overview_sort(self):
+        self.assertTrue(core.is_doc_or_test_path(".github/scripts/test_apk_naming.py"))
+        self.assertEqual(core.classify_file_kind(".github/scripts/test_apk_naming.py"), "test")
+        self.assertIsNone(core._clean_url("http://}"))
+        self.assertIsNone(core._clean_url("https://}"))
+        self.assertEqual(core._clean_url("https://example.com/path."), "https://example.com/path")
+
+        findings, urls, ips = [], {}, {}
+        core._scan_code_lines(
+            "ClientManager.java",
+            [(1, 'forkgram("org.forkgram.messenger", "Forkgram", false, false, "", "13.4.7.0"),')],
+            findings, urls, ips,
+        )
+        self.assertNotIn("13.4.7.0", ips)
+
+        overview = gh_agent.Agent._overview({
+            "repo": "acme/demo", "status": "UPDATE", "files_summary": [], "commits": [],
+            "findings": [
+                {"severity": "HIGH", "category": "rollback-removed", "file": "A_Base.java", "line_num": 1, "side": "base"},
+                {"severity": "HIGH", "category": "jvm-dynamic-code-load", "file": "Z_Target.java", "line_num": 9},
+            ],
+        })
+        self.assertEqual(overview["findings"][0]["file"], "Z_Target.java")
+        self.assertEqual(overview["findings"][1]["file"], "A_Base.java")
+
+    def test_network_inventory_hosts_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "projects.json"
+            cfg.write_text(json.dumps({"projects": [{"repo": "acme/demo", "track": "releases", "audited_tag": "v1.0", "audited_sha": "a" * 40}]}))
+            agent = gh_agent.Agent(cfg, Mock())
+            report = {
+                "repo": "acme/demo", "status": "UPDATE",
+                "audited_tag": "v1.0", "audited_sha": "a" * 40,
+                "latest_tag": "v2.0", "latest_sha": "b" * 40,
+                "diff_source": "github-api", "review_id": "rev1", "error": None,
+                "files_summary": [], "assets": [], "commits": [], "findings": [],
+            }
+            raw = {
+                "Api.java": '@@ -0,0 +1,2 @@\n+prefs.put("k", "v");\n+String u = "https://api.service.example/v1";\n',
+            }
+            aid = agent.db.save(report, raw)["audit_id"]
+            self.assertEqual(agent.get_network_inventory(aid, hosts_only=False)["total"], 2)
+            hosts = agent.get_network_inventory(aid, hosts_only=True)
+            self.assertEqual(hosts["total"], 1)
+            self.assertEqual(hosts["items"][0]["host"], "api.service.example")

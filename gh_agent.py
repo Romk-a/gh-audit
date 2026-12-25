@@ -302,6 +302,13 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                 group.setdefault("additional_lines", []).append(finding["line_num"])
             else:
                 omitted_lines = True
+        sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
+        compact.sort(key=lambda f: (
+            sev_rank.get(f.get("severity", "INFO"), 9),
+            1 if f.get("side") == "base" else 0,
+            f.get("file", ""),
+            f["line_num"] if f.get("line_num") is not None else 10**9,
+        ))
         sections["findings"] = compact
         sections["added_doc_urls"] = report.get("added_doc_urls", [])
         for key in ("added_urls", "added_ips"):
@@ -497,13 +504,31 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         return self.db.history(self._entry(repo).repo, offset, limit)
 
     def get_findings(self, audit_id: str, severity: str = "", path: str = "",
+                     side: str = "", category: str = "", exclude_moved: bool = False,
                      offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        """Read individual scanner findings with severity, location and evidence from a saved audit. Filter by path or severity to investigate a summary."""
+        """Read individual scanner findings with severity, location and evidence from a saved audit. Filter by path, severity, side, category or exclude_moved."""
         if severity and severity.upper() not in ("CRITICAL", "HIGH", "MEDIUM", "INFO"):
             raise ValueError("Unknown severity")
+        if side and side.lower() not in ("base", "target"):
+            raise ValueError("Expected side 'base', 'target', or empty")
+        if type(exclude_moved) is not bool:
+            raise ValueError("Expected boolean exclude_moved")
+        side_norm = side.lower()
         findings = self._report(audit_id)["findings"]
-        return page([f for f in findings if (not severity or f["severity"] == severity.upper())
-                     and (not path or f["file"] == path)], offset, limit)
+        filtered = []
+        for f in findings:
+            if severity and f["severity"] != severity.upper():
+                continue
+            if path and f["file"] != path:
+                continue
+            if side_norm and (f.get("side") or "target") != side_norm:
+                continue
+            if category and f.get("category") != category:
+                continue
+            if exclude_moved and "possible move to " in (f.get("message") or ""):
+                continue
+            filtered.append(f)
+        return page(filtered, offset, limit)
 
     def get_changed_files(self, audit_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
         """List risk-ranked paths, change counts and patch availability offline. Use get_diffs for the underlying text."""

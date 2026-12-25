@@ -59,7 +59,13 @@ SUPPLY = {
     "integrity": r"(?i)sha(256|512)|checksum|integrity",
     "signature": SIGNALS["signing"],
     "lifecycle": r'"(?:preinstall|install|postinstall|prepare)"\s*:',
+    "git-dependency-clone": r"""\bgit\s+clone\b|["']git["']\s*,\s*["']clone["']""",
 }
+BOILERPLATE_HOSTS = {
+    "schemas.android.com", "developer.android.com", "d.android.com",
+    "www.w3.org", "ns.adobe.com", "example.com",
+}
+UNPINNED_PIP_RE = re.compile(r"\bpip3?\s+install\b(?P<args>[^\n;|&]+)")
 METHOD = re.compile(r'(?i)\b(GET|POST|PUT|DELETE|PATCH|HEAD)\s*\(')
 URL = re.compile(r'https?://[^\s"\x27<>\x60]+')
 DATA = {"credential": SIGNALS["credentials"], "identity": re.compile("email|user_id"),
@@ -139,6 +145,14 @@ def inventory(path, raw, baseline, mode):
             for category, pattern in SUPPLY.items():
                 if re.search(pattern, line):
                     yield dict(meta, category=category)
+            pip_m = UNPINNED_PIP_RE.search(line)
+            if pip_m and not line.lstrip().startswith("#"):
+                raw_args = pip_m.group("args")
+                if "--require-hashes" not in raw_args and not re.search(r"(?:^|\s)(?:-r|--requirement)\b", raw_args):
+                    tokens = [t for t in raw_args.split() if not t.startswith("-") and not t.startswith(".")]
+                    unpinned = [t for t in tokens if "==" not in t and "@" not in t and t not in {"pip", "setuptools", "wheel"}]
+                    if unpinned:
+                        yield dict(meta, category="unpinned-pip-install", packages=unpinned[:10])
         else:
             for category, regex in SIGNALS.items():
                 if regex.search(line):
@@ -234,13 +248,20 @@ class Inventory:
                     extensions=Counter(Path(p).suffix for p in paths).most_common(30),
                     components=Counter(p.split("/")[0] for p in paths).most_common(30),
                     entry_points=[p for p in paths if Path(p).stem in ("index","main","__main__","app","lib","server")][:50],
-                    manifests=[p for p in paths if Path(p).name in gh_dependencies.MANIFESTS][:50],
+                    manifests=[p for p in paths if Path(p).name in gh_dependencies.MANIFESTS
+                               or gh_gradle.is_manifest(p)][:50],
                     coverage=self.get_review_coverage(audit_id))
 
-    def _inventory(self, key, mode, offset, limit):
+    def _inventory(self, key, mode, offset, limit, exclude_boilerplate=False, hosts_only=False):
         report = self._report(key)
         baseline = report["status"] == "UNAUDITED"
         rows = [row for p, raw in self._stored(key) for row in inventory(p, raw, baseline, mode)]
+        if mode == "network":
+            if exclude_boilerplate:
+                rows = [r for r in rows if not core.is_localization_path(r["file"])
+                        and (r.get("host") or "") not in BOILERPLATE_HOSTS]
+            if hosts_only:
+                rows = [r for r in rows if r.get("host")]
         counts = Counter(r.get("category") or r.get("host") or "dynamic" for r in rows)
         result = dict(scope="snapshot" if baseline else "changed lines", counts=counts.most_common(50),
                       **page(rows, offset, limit))
@@ -254,9 +275,14 @@ class Inventory:
                           removed_only=sorted(domains["removed"] - domains["added"])[:100])
         return result
 
-    def get_network_inventory(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """Find URL, domain and request hints in stored text offline. Domain changes cover changed lines only. No network activity is observed."""
-        return self._inventory(audit_id, "network", offset, limit)
+    def get_network_inventory(self, audit_id: str, exclude_boilerplate: bool = False,
+                              hosts_only: bool = False,
+                              offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Find URL, domain and request hints in stored text offline. Use exclude_boilerplate=true to omit locales/schemas and hosts_only=true to omit hostless dynamic calls."""
+        if type(exclude_boilerplate) is not bool or type(hosts_only) is not bool:
+            raise ValueError("Expected boolean exclude_boilerplate and hosts_only")
+        return self._inventory(audit_id, "network", offset, limit,
+                               exclude_boilerplate=exclude_boilerplate, hosts_only=hosts_only)
 
     def get_security_overview(self, audit_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
         """Locate sensitive operations and related scanner signals in saved source or patches. Treat lexical matches as leads requiring code review."""
@@ -305,10 +331,12 @@ class Inventory:
 
     def verify_release_bundle(self, audit_id: str, verify_hashes: bool = True, verify_signatures: bool = True,
                               verify_attestations: bool = True, compare_embedded_binaries: bool = True,
-                              inspect_installers: bool = True) -> dict[str, Any]:
-        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. May invoke local verifiers. No installer is executed."""
+                              inspect_installers: bool = True, compare_base: bool = False) -> dict[str, Any]:
+        """Recheck the tag, download release assets and save hash, signature, provenance and inspection evidence. Set compare_base=true to diff matching base vs target APKs."""
         if verify_hashes is not True:
             raise ValueError("Digest checks cannot be disabled")
+        if type(compare_base) is not bool:
+            raise ValueError("Expected boolean compare_base")
         report = self._report(audit_id)
         try:
             assets = self._assets(report, "target")
@@ -318,6 +346,34 @@ class Inventory:
             self._save_checks(audit_id, "bundle", {"latest": dict(error=type(exc).__name__, assets={},
                 warnings=["release recheck failed"], coverage=dict(digest_checked=0, attestations_verified=0))})
             raise
+        if compare_base and report.get("status") == "UPDATE":
+            base_comparisons = []
+            try:
+                base_apks = [a["name"] for a in self._assets(report, "base") if a["name"].lower().endswith(".apk")]
+                target_apks = [a["name"] for a in assets if a["name"].lower().endswith(".apk")]
+                pairs = [(base_apks[0], target_apks[0])] if len(base_apks) == 1 and len(target_apks) == 1 else []
+                for b_name, t_name in pairs:
+                    diff = self.compare_releases(audit_id, b_name, t_name, offset=0, limit=5)
+                    apk = diff.get("apk") or {}
+                    base_comparisons.append({
+                        "base_asset": b_name,
+                        "target_asset": t_name,
+                        "same_signers": apk.get("same_signers"),
+                        "same_package": apk.get("same_package"),
+                        "base_signers": (apk.get("before") or {}).get("signer_sha256"),
+                        "target_signers": (apk.get("after") or {}).get("signer_sha256"),
+                        "permissions_added": apk.get("permissions_added"),
+                        "permissions_removed": apk.get("permissions_removed"),
+                        "dex_files_added": apk.get("dex_files_added"),
+                        "dex_files_removed": apk.get("dex_files_removed"),
+                        "xposed_scope_added": apk.get("xposed_scope_added"),
+                        "xposed_scope_removed": apk.get("xposed_scope_removed"),
+                        "manifest_changes": apk.get("manifest_changes"),
+                        "component_changes": apk.get("component_changes"),
+                    })
+            except (ValueError, RuntimeError, OSError) as exc:
+                data.setdefault("warnings", []).append(f"base APK comparison failed: {type(exc).__name__}")
+            data["base_comparisons"] = base_comparisons
         self._save_checks(audit_id, "bundle", {"latest": data})
         return data
 
