@@ -640,6 +640,9 @@ class NoiseAndFilterTests(unittest.TestCase):
         self.assertEqual(core.classify_file_kind(".github/scripts/test_apk_naming.py"), "test")
         self.assertIsNone(core._clean_url("http://}"))
         self.assertIsNone(core._clean_url("https://}"))
+        self.assertEqual(core._clean_url("https://example.com/"), "https://example.com/")
+        self.assertIsNone(core._clean_url("https://bit.ly/}"))
+        self.assertEqual(core._clean_url("https://bit.ly/abc}"), "https://bit.ly/abc")
         self.assertEqual(core._clean_url("https://example.com/path."), "https://example.com/path")
 
         findings, urls, ips = [], {}, {}

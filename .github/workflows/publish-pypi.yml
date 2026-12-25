@@ -1,6 +1,11 @@
 name: Publish PyPI
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Full tested main commit SHA
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -12,16 +17,20 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - name: Use verified GitHub release artifacts
         env:
+          EXPECTED_SHA: ${{ inputs.commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$(jq -r .version server.json)" --jq .object.sha)" = "$GITHUB_SHA"
+          tag=v$(jq -r .version server.json)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir release
           (cd release && sha256sum -c SHA256SUMS)
           mkdir dist
           cp "release/gh_audit_mcp-${tag#v}-py3-none-any.whl" "release/gh_audit_mcp-${tag#v}.tar.gz" dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
-        with:
-          skip-existing: true

@@ -63,6 +63,16 @@ class ApkDiffTests(unittest.TestCase):
         self.assertEqual(got_s, strings)
         self.assertEqual(got_t, strings[:3])
 
+    def test_package_samples_preserve_totals(self):
+        prefixes = {chr(97 + i): i + 1 for i in range(12)}
+        prefixes.update({f"okhttp3.sub{i}": i for i in range(14)})
+        result = gh_apk_diff.compare_apk_to_source(
+            {"package_prefixes": prefixes}, {}, declared_deps=["com.squareup.okhttp3:okhttp"]
+        )
+        for group, omitted in (("obfuscated", 2), ("dep_namespace", 4)):
+            self.assertEqual(len(result["packages"][group]), 10)
+            self.assertEqual(result["packages"][group + "_truncated"], omitted)
+
     def test_extract_and_compare_buckets(self):
         strings = [
             "Lcom/example/app/Main;",

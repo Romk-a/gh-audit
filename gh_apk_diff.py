@@ -358,8 +358,10 @@ def compare_apk_to_source(
         },
         "packages": {
             "source_match": pkg_source,
-            "dep_namespace": pkg_dep,
-            "obfuscated": pkg_obfuscated,
+            "dep_namespace": pkg_dep[:10],
+            "dep_namespace_truncated": max(0, len(pkg_dep) - 10),
+            "obfuscated": pkg_obfuscated[:10],
+            "obfuscated_truncated": max(0, len(pkg_obfuscated) - 10),
             "unexplained_in_apk": pkg_unexplained,
         },
         "permissions": {

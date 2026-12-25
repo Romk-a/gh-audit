@@ -354,13 +354,15 @@ HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 def _clean_url(raw: str) -> str | None:
     """Strip trailing punctuation and reject placeholder/broken URLs without a valid host."""
-    cleaned = raw.rstrip(".,;:")
+    cleaned = raw.rstrip(".,;:}")
     try:
         parsed = urllib.parse.urlsplit(cleaned)
     except ValueError:
         return None
     host = parsed.hostname
     if not host or any(ch in host for ch in ("{", "}", "\\")):
+        return None
+    if parsed.path == "/" and raw.rstrip(".,;:").endswith("/}"):
         return None
     return cleaned
 

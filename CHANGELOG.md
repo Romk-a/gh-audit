@@ -1,5 +1,12 @@
 # Release history
 
+## 1.2.0
+
+- Trace Java and Kotlin changes across files and inspect static Gradle dependencies.
+- Inspect Android manifests and compare APKs with a previous release or pinned source. Review unexplained packages, hosts, permissions and exported components. Dependency and obfuscation samples show the ten largest groups and omitted counts.
+- Filter findings by category and side, exclude moved code and boilerplate hosts, and request compact diffs.
+- Preserve valid root URLs during inventory and open local audit history on Windows using inherited directory permissions.
+
 ## 1.1.0
 
 - Start a 15-tool MCP session with `gh-audit-mcp mcp --profile compact`. The default full profile keeps all 46 review tools. Management and approval are separate opt-ins.

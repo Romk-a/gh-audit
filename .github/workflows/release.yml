@@ -1,6 +1,11 @@
 name: Release
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Full tested main commit SHA
+        required: true
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -46,8 +51,12 @@ jobs:
           name: distribution
           path: dist
       - env:
+          EXPECTED_SHA: ${{ inputs.commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
           tag=v$(jq -r .version server.json)
           (cd dist && sha256sum -c SHA256SUMS)
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "gh-audit $tag" --notes-file CHANGELOG.md
+          awk '/^## / {if (seen++) exit} seen' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -Fx "## ${tag#v}" "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "gh-audit $tag" --notes-file "$RUNNER_TEMP/notes.md"

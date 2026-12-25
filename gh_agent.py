@@ -187,7 +187,9 @@ class History:
                 raise ValueError("Refusing symlink for local audit history") from exc
             raise
         try:
-            os.fchmod(fd, 0o600)
+            # Windows inherits the parent directory ACL and has no fchmod.
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
         db = sqlite3.connect(self.path, timeout=10)

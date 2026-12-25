@@ -2,11 +2,15 @@ name: Publish MCP Registry
 on:
   workflow_dispatch:
     inputs:
+      commit:
+        description: Full tested main commit SHA
+        required: true
+        type: string
       package:
         type: choice
         description: Distribution to advertise
         options: [mcpb, pypi]
-        default: mcpb
+        default: pypi
 permissions:
   contents: read
   id-token: write
@@ -19,9 +23,12 @@ jobs:
         with:
           persist-credentials: false
       - env:
+          EXPECTED_SHA: ${{ inputs.commit }}
           GH_TOKEN: ${{ github.token }}
           PACKAGE: ${{ inputs.package }}
         run: |
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$(jq -r .version server.json)" --jq .object.sha)" = "$GITHUB_SHA"
           version=$(jq -r .version server.json)
           server_name=$(jq -r .name server.json)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
