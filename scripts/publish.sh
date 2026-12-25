@@ -42,7 +42,18 @@ for file in "$work"/*.whl "$work"/*.tar.gz; do
   jq -e --arg file "${file##*/}" --arg sha "$digest" 'any(.urls[]; .filename==$file and .digests.sha256==$sha)' "$work/pypi.json"
 done
 python3 -m venv "$work/env"
-"$work/env/bin/python" -m pip install --no-cache-dir --index-url https://pypi.org/simple "gh-audit-mcp==$version"
+# PyPI's version endpoint can update before the Simple index used by pip.
+for delay in 5 10 20 40 0; do
+  if "$work/env/bin/python" -m pip install --no-cache-dir --index-url https://pypi.org/simple \
+      "gh-audit-mcp==$version" 2>&1 | tee "$work/install.log"; then
+    break
+  fi
+  if [[ $delay == 0 ]] || ! grep -Fq "No matching distribution found for gh-audit-mcp==$version" "$work/install.log"; then
+    exit 1
+  fi
+  echo "Waiting ${delay}s for PyPI to index $version" >&2
+  sleep "$delay"
+done
 cli="$work/env/bin/gh-audit-mcp"
 test "$("$cli" --version)" = "$version"
 "$cli" demo --json | jq -e '.same_tag.status=="TAMPERED_TAG"'
