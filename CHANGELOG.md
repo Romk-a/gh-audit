@@ -1,5 +1,10 @@
 # Release history
 
+## Unreleased
+
+- Retry timed-out APK downloads of 10–100 MiB once with a 180-second socket timeout, retaining download budgets and digest checks.
+- Skip authentication keyword warnings for JSON translation string pairs while keeping network and credential checks active.
+
 ## 1.3.0
 
 - Match APK type names against pinned local JAR/AAR files and explain permissions with library manifests. Maven Central AAR/JAR lookup and one level of POM dependencies require separate opt-ins.

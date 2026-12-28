@@ -366,6 +366,48 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(result["sha256"])
         self.assertEqual(result["hash_status"],"not-computed")
 
+    def test_large_apk_timeout_restarts_and_verifies_bytes(self):
+        blob = b"x" * (10 * 1024**2)
+        asset = dict(name="release.APK", browser_download_url="https://example.test/1",
+                     size=len(blob), digest="sha256:" + hashlib.sha256(blob).hexdigest())
+        budget = core.DownloadBudget(remaining=len(blob) + 3, attempts=1)
+        with patch("urllib.request.urlopen") as opened:
+            opened.return_value.__enter__.return_value.read.side_effect = [
+                b"abc", TimeoutError(), blob, b""]
+            cache = {}
+            self.assertEqual(core.download_checked_asset(core.GitHubClient(), asset,
+                             budget=budget, cache=cache), blob)
+            self.assertEqual([c.kwargs["timeout"] for c in opened.call_args_list], [60, 180])
+            self.assertEqual((budget.remaining, budget.attempts), (0, 0))
+            self.assertEqual(list(cache.values()), [blob])
+
+        with patch("urllib.request.urlopen") as opened:
+            opened.side_effect = [core.urllib.error.URLError(TimeoutError()), opened.return_value]
+            opened.return_value.__enter__.return_value.read.side_effect = [blob, b""]
+            cache = {}
+            with self.assertRaises(core.AssetDigestMismatch):
+                core.download_checked_asset(core.GitHubClient(), dict(asset, digest="sha256:" + "0"*64),
+                                            cache=cache)
+            self.assertFalse(cache)
+
+    def test_apk_retry_is_bounded(self):
+        size = 10 * 1024**2
+        for name, length, budget, error, calls in [
+            ("a.apk", size, None, TimeoutError, 2),
+            ("a.apk", size, core.DownloadBudget(attempts=0), TimeoutError, 1),
+            ("a.apk", size, core.DownloadBudget(remaining=size-1), TimeoutError, 1),
+            ("a.apk", size-1, None, TimeoutError, 1),
+            ("a.zip", size, None, TimeoutError, 1),
+            ("a.apk", size, None, ConnectionError, 1),
+        ]:
+            with self.subTest(name=name, length=length, budget=budget, error=error):
+                client = Mock()
+                client.download_bytes.side_effect = error
+                with self.assertRaises(error):
+                    core.download_checked_asset(client, dict(name=name, size=length,
+                                                browser_download_url="https://example.test"), budget=budget)
+                self.assertEqual(client.download_bytes.call_count, calls)
+
     def test_asset_budget(self):
         assets = [dict(id=i, name=str(i), size=100*1024**2) for i in range(6)]
         self.client.download_bytes.side_effect = [OSError("offline")]*6 + [b"abc"]

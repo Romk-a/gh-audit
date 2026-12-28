@@ -13,6 +13,13 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 FULL_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+LOCALIZATION_PATH_RE = re.compile(
+    r"(^|/)(assets/lang|locales?|i18n|l10n|res/values[^/]*)/|"
+    r"\.(po|pot|arb)$",
+    re.IGNORECASE,
+)
+_JSON_STRING = r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+_TRANSLATION_PAIR = re.compile(rf'{_JSON_STRING}\s*:\s*{_JSON_STRING},?')
 
 def lines(raw, baseline):
     old = new = None
@@ -200,6 +207,7 @@ class MoveIndex:
 
 def behavior(raw, path="", move_index=None):
     python = path.endswith((".py", ".pyi"))
+    localized_json = path.lower().endswith(".json") and LOCALIZATION_PATH_RE.search(path)
     changed = {"added": [], "removed": []}
     scopes = {"added": {}, "removed": {}}
     bodies = {"added": [], "removed": []}
@@ -247,6 +255,9 @@ def behavior(raw, path="", move_index=None):
                 continue
             for category, pattern in RULES.items():
                 if pattern.search(text):
+                    if (category == "auth-behavior-change" and localized_json
+                            and _TRANSLATION_PAIR.fullmatch(text)):
+                        continue
                     signal(category, number, kind)
             if SECRET.search(text) and STORE.search(text):
                 signal("credential-storage", number, kind)

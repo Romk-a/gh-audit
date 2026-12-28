@@ -309,11 +309,7 @@ DOC_OR_TEST_PATH_RE = re.compile(
     r"\.(md|rst|txt))$",
     re.IGNORECASE,
 )
-LOCALIZATION_PATH_RE = re.compile(
-    r"(^|/)(assets/lang|locales?|i18n|l10n|res/values[^/]*)/|"
-    r"\.(po|pot|arb)$",
-    re.IGNORECASE,
-)
+LOCALIZATION_PATH_RE = gh_review.LOCALIZATION_PATH_RE
 BIDI_CHARS_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
 ZERO_WIDTH_STRICT_RE = re.compile(r"[\u200b\u2060\ufeff]")
@@ -1076,13 +1072,13 @@ class GitHubClient:
         except urllib.error.URLError as exc:
             raise GitHubError(f"Network error contacting {url}: {exc.reason}") from exc
 
-    def download_bytes(self, url: str, *, budget: DownloadBudget | None = None) -> bytes:
+    def download_bytes(self, url: str, *, budget: DownloadBudget | None = None, timeout: int = 60) -> bytes:
         req = urllib.request.Request(url, headers={"Accept": "application/octet-stream", "User-Agent": USER_AGENT})
         # Never forward a GitHub bearer token to a redirected storage host.
         if self.token and url.startswith(self.api_base + "/"):
             req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 limit = 100 * 1024**2
                 buf = io.BytesIO()
                 while True:
@@ -1106,6 +1102,8 @@ class GitHubClient:
                     if buf.tell() > limit:
                         raise GitHubError("Asset download exceeds 100 MiB")
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise exc.reason from exc
             raise GitHubError(f"Failed downloading {url}: {exc}") from exc
 
     def get_repo_info(self, repo: str) -> dict[str, Any]:
@@ -1757,7 +1755,19 @@ def download_checked_asset(
         download_url = provider_for(repo).asset_url(client, repo, asset)
     else:
         download_url = asset["browser_download_url"]
-    data = client.download_bytes(download_url, budget=budget) if budget else client.download_bytes(download_url)
+    try:
+        data = client.download_bytes(download_url, budget=budget) if budget else client.download_bytes(download_url)
+    except TimeoutError:
+        size = asset.get("size")
+        if (not str(asset.get("name", "")).lower().endswith(".apk")
+                or type(size) is not int or not 10 * 1024**2 <= size <= 100 * 1024**2):
+            raise
+        # Restart from byte zero. Bytes already read still count against the shared budget.
+        if budget is not None:
+            if budget.attempts <= 0 or budget.remaining < size:
+                raise
+            budget.attempts -= 1
+        data = client.download_bytes(download_url, budget=budget, timeout=180)
     validate_asset_bytes(asset, data)
     if cache is not None:
         cache[cache_key] = data

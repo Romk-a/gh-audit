@@ -35,6 +35,18 @@ def diff(before, after):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_translation_strings_only_skip_auth_keyword(self):
+        raw = diff('"Login": "Old login",\n', '"Login": "New \\"login\\" text",\n')
+        for path in ("app/src/main/assets/lang/en.json", "locales/ru.json", "i18n/es.json"):
+            self.assertEqual(gh_review.behavior(raw, path), [])
+        for path in ("config.json", "src/i18n/auth.js"):
+            self.assertEqual([r[1] for r in gh_review.behavior(raw, path)],
+                             ["auth-behavior-change"] * 2)
+        raw = diff("", '"require_auth": false,\n"Login": "https://example.test/login",\n')
+        signals = gh_review.behavior(raw, "assets/lang/en.json")
+        self.assertIn(("MEDIUM", "auth-behavior-change", 1, "added"), signals)
+        self.assertIn(("MEDIUM", "network-destination-change", 2, "added"), signals)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
