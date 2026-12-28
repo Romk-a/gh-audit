@@ -1,22 +1,45 @@
 ![gh-audit](docs/banner.svg)
 
-[English](README.md) · **Русский** · [MIT](LICENSE)
+[English](README.md) · **Русский** · [Быстрый старт](#быстрый-старт) · [MIT](LICENSE)
 
 # gh-audit
 
-[Проверки Android](docs/evidence.md#android) сопоставляют APK с исходниками, локальными JAR и AAR, показывают места использования URL в DEX и признаки генерации классов. Для одного уровня зависимостей из POM включите `query_maven=true` и `query_transitive=true` вместе с `compare_source=true`. Команда `watch --ota` отдельно проверяет подписанный список обновлений формата InstaEclipse.
+gh-audit проверяет обновления проектов на GitHub, Forgejo и Gitea. Через командную строку или ИИ-ассистента можно узнать, что изменилось в коде и не заменили ли файлы релиза под прежним тегом.
 
-С версии 1.3.0 для публичных проектов Forgejo и Gitea можно указать HTTPS-адрес или `host/owner/repo`. Например, `gh-audit-mcp check https://codeberg.org/forgejo/forgejo --json`. Для полного сравнения нужен Git. Формат `owner/repo` по-прежнему означает GitHub. [Ограничения](docs/installation.md#repository-hosts).
+## Быстрый старт
+
+Понадобятся [uv](https://docs.astral.sh/uv/), Python 3.11+ и Codex CLI. В доверенном каталоге выполните две команды. Первая добавляет публичный проект GitHub для отслеживания. Вторая один раз подключает gh-audit к Codex. [Настройка других MCP-клиентов](https://romk-a.github.io/gh-audit/mcp/)
+
+```bash
+uvx gh-audit-mcp add pallets/click
+codex mcp add gh-audit -- uvx gh-audit-mcp mcp
+```
+
+**Откройте новую сессию Codex и отправьте этот запрос.** Для проверки своего проекта замените `pallets/click` в первой команде и в запросе.
+
+> Проверь последний релиз pallets/click через MCP-сервер gh-audit. Вызови list_projects, затем audit_project с include_overview=true. Укажи тег, SHA коммита и audit_id. Какие находки стоит проверить в первую очередь? Покажи файлы и строки, объясни, что осталось за пределами проверки. Версию не одобряй.
+
+**При первом запуске ожидайте статус `UNAUDITED`.** Сейчас вы проверяете снимок проекта. Когда вы одобрите исходную версию, следующие проверки будут сравнивать обновления с этим коммитом.
+
+### Что ещё спросить у ассистента
+
+**Разобрать подозрительный фрагмент**
+
+> Используй тот же audit_id. Проверь по исходникам находку с самым высоким риском. Что на самом деле делает этот код? Покажи соответствующие строки и объясни, может ли срабатывание быть ложным.
+
+**Проверить обновления после одобрения исходной версии**
+
+> Проверь через gh-audit обновления всех отслеживаемых проектов. Сначала покажи перемещённые теги и заменённые файлы релизов. Для каждого обновления кратко опиши изменения в скриптах установки, зависимостях и CI. Укажи, что проверить не удалось. Ничего не одобряй.
+
+## Демо без ассистента
 
 [Сайт](https://romk-a.github.io/gh-audit/ru/) · [Подключение MCP](https://romk-a.github.io/gh-audit/mcp/) · [Пример проверки](https://romk-a.github.io/gh-audit/examples/) · [Релизы](https://github.com/Romk-a/gh-audit/releases)
-
-Быстрый старт через [PyPI](https://pypi.org/project/gh-audit-mcp/) с Python 3.11+ и [uv](https://docs.astral.sh/uv/)
 
 ```bash
 uvx gh-audit-mcp demo
 ```
 
-Первый запуск скачивает пакет и зависимости. Для постоянной установки используйте `pipx install gh-audit-mcp`. Для подключения к Codex выполните `codex mcp add gh-audit -- uvx gh-audit-mcp mcp`. В [официальном реестре MCP](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest) сервер указан как `io.github.Romk-a/gh-audit`. Для CI доступен [GitHub Action](https://github.com/marketplace/actions/gh-audit-release-review).
+Первый запуск скачивает пакет и зависимости. Для постоянной установки используйте `pipx install gh-audit-mcp`. В [официальном реестре MCP](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest) сервер указан как `io.github.Romk-a/gh-audit`. Для CI доступен [GitHub Action](https://github.com/marketplace/actions/gh-audit-release-review).
 
 С версии 1.1.0 команда `uvx gh-audit-mcp mcp --profile compact` открывает 15 инструментов для основной проверки. По умолчанию профиль `full` сохраняет 46 инструментов. Для ведения журнала, проверки зависимостей и экспорта используйте `full`. Поле `tool_profile` в `get_capabilities` показывает активный профиль. В обоих режимах управление и подтверждение версий включаются отдельно.
 
@@ -26,7 +49,11 @@ uvx gh-audit-mcp demo
 
 Пакет и команда называются `gh-audit-mcp` и требуют Python 3.11+. Имя gh-audit на PyPI занято другим проектом. Для работы с прежней историей укажите в `GH_AUDIT_CONFIG` абсолютный путь к существующему projects.json.
 
-Локальный CLI-инструмент для аудита обновлений open-source проектов на GitHub.
+## Возможности
+
+[Проверки Android](docs/evidence.md#android) сопоставляют APK с исходниками, локальными JAR и AAR, показывают места использования URL в DEX и признаки генерации классов. Для одного уровня зависимостей из POM включите `query_maven=true` и `query_transitive=true` вместе с `compare_source=true`. Команда `watch --ota` отдельно проверяет подписанный список обновлений формата InstaEclipse.
+
+С версии 1.3.0 для публичных проектов Forgejo и Gitea можно указать HTTPS-адрес или `host/owner/repo`. Например, `gh-audit-mcp check https://codeberg.org/forgejo/forgejo --json`. Для полного сравнения нужен Git. Формат `owner/repo` по-прежнему означает GitHub. [Ограничения](docs/installation.md#repository-hosts).
 
 Вместо слепого доверия Release Notes утилита:
 - хранит точный `audited_sha` и `audited_assets` (защита от подмены тега, перепаковки, докладывания или удаления релизных ассетов);

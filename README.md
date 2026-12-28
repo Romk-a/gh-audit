@@ -14,12 +14,30 @@ A local CLI and MCP server for reviewing GitHub, Forgejo and Gitea updates. Pin 
 
 Release notes say “maintenance update.” Did the installer change? Did someone replace a download under the same tag? **gh-audit** shows the relevant files, lines, and release metadata so you can check.
 
-| Question | What to inspect |
-| --- | --- |
-| Did the version I approved change? | The saved commit SHA and fingerprints of release assets |
-| Where should I start reading? | Risk-sorted diffs, build scripts, dependency changes and new network destinations |
-| How much did the tool see? | File counts, missing patches, sampling and exclusions in `coverage` |
-| Can I revisit the evidence? | Saved reports and patches in SQLite, searchable offline by `audit_id` |
+## Quick start
+
+With [uv](https://docs.astral.sh/uv/), Python 3.11+ and Codex CLI, run these two commands in a trusted directory. The first tracks a public GitHub project. The second connects gh-audit to Codex once. [Using another MCP client?](https://romk-a.github.io/gh-audit/mcp/)
+
+```bash
+uvx gh-audit-mcp add pallets/click
+codex mcp add gh-audit -- uvx gh-audit-mcp mcp
+```
+
+**Open a new Codex session and paste this prompt.** To review your own repository, replace `pallets/click` in both the first command and the prompt.
+
+> Use gh-audit MCP to review the latest release of pallets/click. Call list_projects, then audit_project with include_overview=true. Give me the tag, commit SHA and audit_id. Which findings should I check first? Cite files and lines, explain gaps in coverage and leave approval to me.
+
+**Expect `UNAUDITED` on the first run.** You’re reviewing a snapshot. Once you approve a baseline, future checks compare against that commit.
+
+### Follow-up prompts
+
+**Investigate a finding**
+
+> Use the same audit_id. Check the highest-risk finding against the source. What does the code actually do? Show the relevant lines and explain whether this could be a false positive.
+
+**Check for updates after approving a baseline**
+
+> Use gh-audit to check all tracked projects for updates. Prioritize moved tags and changed downloads. For each update, summarize changes to installation scripts, dependencies and CI. Flag anything you couldn’t verify. Don’t approve anything.
 
 ## Try a review offline
 
@@ -43,7 +61,7 @@ For repeated checks, run `pipx install gh-audit-mcp`. Use `gh-audit-mcp check pa
 
 Starting in 1.3.0, use an HTTPS repository URL or `host/owner/repo`. Run `gh-audit-mcp check https://codeberg.org/forgejo/forgejo --json` for a one-off check. Use Git for full comparisons. See [provider limitations](docs/installation.md#repository-hosts).
 
-## Quick start
+## Run from a source checkout
 
 The core CLI uses the Python 3.10+ standard library. The examples use Bash and Git. Public repositories work without a token. For authenticated requests, use `gh auth login`, `GITHUB_TOKEN` or `GH_TOKEN`.
 
@@ -66,6 +84,13 @@ The first check reports **UNAUDITED**. Review the findings and coverage. To insp
 When satisfied, run the exact `approve --review` command printed by the check. It fetches the target again and rejects a changed review ID. Future checks compare against that approved commit. A review ID binds the target metadata and configuration to the decision. It does not certify the code.
 
 ### Reading a check
+
+| Question | What to inspect |
+| --- | --- |
+| Did the version I approved change? | The saved commit SHA and fingerprints of release assets |
+| Where should I start reading? | Risk-sorted diffs, build scripts, dependency changes and new network destinations |
+| How much did the tool see? | File counts, missing patches, sampling and exclusions in `coverage` |
+| Can I revisit the evidence? | Saved reports and patches in SQLite, searchable offline by `audit_id` |
 
 | Status | Next step |
 | --- | --- |
@@ -97,14 +122,7 @@ Changing the track of an approved project requires `set-track OWNER/REPO MODE --
 
 ## MCP and JSON tools
 
-Find `io.github.Romk-a/gh-audit` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest). For a PyPI-based setup with Codex, run the following from a trusted directory.
-
-```bash
-uvx gh-audit-mcp add pallets/click
-codex mcp add gh-audit -- uvx gh-audit-mcp mcp
-```
-
-Ask the client to call `list_projects`, then `audit_project` for the tracked repository. [Choose a tool by task](https://romk-a.github.io/gh-audit/mcp/) or add the optional review instructions with `npx skills add Romk-a/gh-audit --skill gh-audit`.
+Find `io.github.Romk-a/gh-audit` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Romk-a%2Fgh-audit/versions/latest). [Connect Codex](#quick-start), [choose a tool by task](https://romk-a.github.io/gh-audit/mcp/) or add the optional review instructions with `npx skills add Romk-a/gh-audit --skill gh-audit`.
 
 ### Focused MCP sessions
 
