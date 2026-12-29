@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gh-audit-mcp"
-version = "1.3.0"
+version = "1.3.1"
 description = "Inspect GitHub, Forgejo and Gitea updates, risk-ranked diffs and release assets with a local CLI and MCP server"
 readme = "README.md"
 license = "MIT"

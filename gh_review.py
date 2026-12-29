@@ -174,6 +174,11 @@ def _movements(changed, scopes):
 
 _LOCALE = re.compile(r"(?:^|/)(?:lang|locales?|i18n|translations)/[^/]+\.json$", re.I)
 _CANVAS = re.compile(r"(?:[\w$]+\.)*\w*canvas\.(?:restore\(\s*\)|restoreToCount\(\s*[\w$.]+\s*\));(?:\s*//.*)?$", re.I)
+_JVM_DESTRUCTIVE_RE = re.compile(
+    r"\b(?:unlink|rmtree|rename(?:To)?|truncate|removeSync|unlinkSync|deleteIfExists|deleteRecursively)\s*\("
+    r"|\.\s*delete\s*\(\s*\)"
+    r"|\b(?:Files?|FileUtils|Path)\s*\.\s*(?:delete\w*|remove(?:All)?|replace)\s*\(",
+)
 
 
 def _rollback(text, path):
@@ -254,6 +259,10 @@ def behavior(raw, path="", move_index=None):
                         signal(category, target, "added", severity)
                 continue
             for category, pattern in RULES.items():
+                if category == "destructive-file-operation" and path.endswith((".java", ".kt")):
+                    if _JVM_DESTRUCTIVE_RE.search(text):
+                        signal(category, number, kind)
+                    continue
                 if pattern.search(text):
                     if (category == "auth-behavior-change" and localized_json
                             and _TRANSLATION_PAIR.fullmatch(text)):
@@ -266,7 +275,7 @@ def behavior(raw, path="", move_index=None):
                     if re.search(r"\b(?:copy|copyfile|copy2)\(", text):
                         signal("credential-duplication", number, kind)
             if kind == "removed":
-                if CHECK.search(text):
+                if CHECK.search(text) and not (localized_json and _TRANSLATION_PAIR.fullmatch(text)):
                     signal("security-check-removed", number, kind, "HIGH")
                 if _rollback(text, path):
                     signal("rollback-removed", number, kind, "HIGH")

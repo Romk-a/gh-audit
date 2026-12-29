@@ -1,6 +1,10 @@
 # Release history
 
-## Unreleased
+## 1.3.1
+
+- Show missing finding snippets from saved baseline snapshots and both sides of a diff. Look up only lines requested on the current page.
+- List up to 20 oversized files in baseline coverage for both local Git and API scans.
+- Reduce false alarms from Java and Kotlin collection operations, removed translations, version strings and Android vector drawables. Detect file deletion calls and retain IP addresses in explicit network contexts.
 
 - Retry timed-out APK downloads of 10–100 MiB once with a 180-second socket timeout, retaining download budgets and digest checks.
 - Skip authentication keyword warnings for JSON translation string pairs while keeping network and credential checks active.

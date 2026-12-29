@@ -127,7 +127,7 @@ def decode(blob):
     return json.loads(zlib.decompress(blob))
 
 
-def _patches(db, audit_id, paths):
+def _patches(db, audit_id, paths, *, skip_missing=False):
     """Fetch compressed patches in bounded SQL batches, retaining caller order."""
     for start in range(0, len(paths), 32):
         batch = paths[start:start + 32]
@@ -137,6 +137,8 @@ def _patches(db, audit_id, paths):
             (audit_id, *batch)))
         for path in batch:
             if path not in rows:
+                if skip_missing:
+                    continue
                 raise ValueError(f"Missing stored patch: {path}")
             yield path, decode(rows.pop(path))
 
@@ -516,9 +518,9 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         if type(exclude_moved) is not bool:
             raise ValueError("Expected boolean exclude_moved")
         side_norm = side.lower()
-        findings = self._report(audit_id)["findings"]
+        report = self._report(audit_id)
         filtered = []
-        for f in findings:
+        for f in report["findings"]:
             if severity and f["severity"] != severity.upper():
                 continue
             if path and f["file"] != path:
@@ -530,7 +532,30 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             if exclude_moved and "possible move to " in (f.get("message") or ""):
                 continue
             filtered.append(f)
-        return page(filtered, offset, limit)
+        paged = page(filtered, offset, limit)
+        # Several findings can share a line. Keep only locations requested on this page.
+        pending = {}
+        for item in paged["items"]:
+            path, number = item.get("file"), item.get("line_num")
+            if item.get("snippet") or not path or path.startswith("<") or not number:
+                continue
+            key = (item.get("side") or "target", number)
+            pending.setdefault(path, {}).setdefault(key, []).append(item)
+        if pending:
+            baseline = report["status"] == "UNAUDITED"
+            with closing(self.db.connect()) as db:
+                for path, patch in _patches(db, audit_id, list(pending), skip_missing=True):
+                    wanted = pending[path]
+                    for _, old, new, text in _lines(patch or "", baseline):
+                        for key in (("base", old), ("target", new)):
+                            matches = wanted.pop(key, None)
+                            if matches:
+                                compact = " ".join(text.split())
+                                for item in matches:
+                                    item["snippet"] = compact if len(compact) <= 120 else compact[:117] + "..."
+                        if not wanted:
+                            break
+        return paged
 
     def get_changed_files(self, audit_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
         """List risk-ranked paths, change counts and patch availability offline. Use get_diffs for the underlying text."""

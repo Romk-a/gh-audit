@@ -564,14 +564,22 @@ _VERSION_CONTEXT_RE = re.compile(
 
 
 _PACKAGE_ID_RE = re.compile(r"""["'](?:com|org|net|io|app|me|de|ru|uz|tw|xyz|top|ua|ir|it|fork|nu)\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+["']""")
+_ANDROID_VECTOR_PATH_RE = re.compile(r"(?:^|/)res/drawable[^/]*/[^/]+\.xml$", re.IGNORECASE)
 
 
 def _is_version_like_ip(text: str, start: int, end: int) -> bool:
     """Return True when an IPv4-shaped match sits in an obvious software-version context."""
+    # Substring of a longer dotted number (e.g. 460.0.0.30.74 or 1.2.3.4.5) is a version, not IPv4.
+    if (start >= 2 and text[start - 1] == "." and text[start - 2].isdigit()) or (
+        end + 1 < len(text) and text[end] == "." and text[end + 1].isdigit()
+    ):
+        return True
     before = text[max(0, start - 40):start]
     after = text[end:end + 24]
-    if re.search(r"(?i)\b(?:https?://|host|ip|addr|server|proxy|endpoint|connect|socket|bind)\b", before):
+    if re.search(r"(?i)\b(?:https?://|(?:host|ip|addr|server|proxy|endpoint|connect|socket|bind)\b)", before):
         return False
+    if text.startswith("0.0.", start):
+        return True
     if re.search(r"(?:^|[\s\"'(=:])[vV]$", before):
         return True
     if _VERSION_CONTEXT_RE.search(before) or _VERSION_CONTEXT_RE.search(after):
@@ -652,6 +660,7 @@ def _scan_code_lines(
 
         if len(stripped) > 600:
             presentation = (l10n or filename.endswith(".css") or re.search(r"/[a-z]{2}-[A-Z]{2}\.json$", filename) or
+                            (_ANDROID_VECTOR_PATH_RE.search(filename) and "android:pathData=" in stripped) or
                             (filename.endswith((".jsx", ".tsx")) and stripped.startswith("<")) or
                             (stripped.startswith("writeFileSync(") and "README.txt" in stripped) or
                             re.match(r'\.keywords\s*\("[^"]+"\)', stripped) or
@@ -1532,7 +1541,7 @@ class LocalGitCache:
             if len(blob_bytes) != size:
                 raise GitHubError("Incomplete git blob")
             if size > 262144:
-                stats["oversized"] += 1
+                _record_oversized(stats, path)
                 continue
             if b"\x00" in blob_bytes:
                 stats["excluded_binary"] += 1
@@ -2325,7 +2334,14 @@ def _baseline_file_priority(path: str) -> tuple[int, str]:
 
 
 def _scan_stats():
-    return dict(excluded_binary=0, excluded_lockfiles=0, oversized=0, failed_files=0, unsampled=0)
+    return dict(excluded_binary=0, excluded_lockfiles=0, oversized=0, oversized_files=[], failed_files=0, unsampled=0)
+
+
+def _record_oversized(stats, path):
+    stats["oversized"] += 1
+    paths = stats.setdefault("oversized_files", [])
+    if len(paths) < 20:
+        paths.append(path)
 
 
 def _eligible(path, stats):
@@ -2343,7 +2359,7 @@ def _collect_baseline_snapshot(client, repo, sha, items, stats):
     for item in items:
         if _eligible(item["path"], stats):
             if (item.get("size") or 0) > 65536:
-                stats["oversized"] += 1
+                _record_oversized(stats, item["path"])
             else:
                 candidates.append(item)
     candidates.sort(key=lambda it: _baseline_file_priority(it["path"]))

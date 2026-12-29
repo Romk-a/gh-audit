@@ -645,6 +645,7 @@ class EndToEndMockTests(unittest.TestCase):
             subprocess.run(["git", "config", "user.name", "Test"], cwd=work, check=True)
             subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=work, check=True)
 
+            (work / "huge.txt").write_bytes(b"x" * 262145)
             (work / "app.py").write_text("print('v1')\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=work, check=True)
             subprocess.run(["git", "commit", "-m", "v1"], cwd=work, check=True, capture_output=True)
@@ -669,8 +670,12 @@ class EndToEndMockTests(unittest.TestCase):
             app_file = next(f for f in cmp_data["files"] if f["filename"] == "app.py")
             self.assertIn("+os.system('id')", app_file["patch"])
 
-            paths, all_txt, exported = cache.collect_baseline_snapshot("acme/local", sha2, remote_url=str(work))
-            self.assertEqual(set(paths), {"app.py", "extra.py"})
+            stats = gh_audit._scan_stats()
+            paths, all_txt, exported = cache.collect_baseline_snapshot(
+                "acme/local", sha2, remote_url=str(work), stats=stats)
+            self.assertEqual(set(paths), {"app.py", "extra.py", "huge.txt"})
+            self.assertEqual(stats["oversized"], 1)
+            self.assertEqual(stats["oversized_files"], ["huge.txt"])
             self.assertEqual(len(all_txt), 2)
             self.assertEqual(len(exported), 2)
 
@@ -962,6 +967,53 @@ class EndToEndMockTests(unittest.TestCase):
 
             findings, _, _, _ = gh_audit.analyze_compare_payload(cmp_data, trusted_authors=["demo-maintainer"])
             self.assertNotIn("new-author", {f.category for f in findings})
+
+    def test_version_like_ips_and_drawable_pathdata_downgrade(self) -> None:
+        long_path = "M0,0 " + ("L10,20 C12,18 14,16 18,12 " * 30) + "Z"
+        files = [
+            (
+                "app/src/main/java/IgCompat.java",
+                'String a = "460.0.0.30.74";\n'
+                'String b = "11.39.6.11.2";\n'
+                'String c = "0.0.55.73";\n'
+                'String d = "http://203.0.113.42/ping";\n',
+            ),
+            (
+                "app/src/main/res/drawable/ic_eye.xml",
+                f'    <path android:pathData="{long_path}" />\n',
+            ),
+            (
+                "app/src/main/res/drawable/ic_bad.xml",
+                f'    <path android:pathData="{long_path} https://evil.example/x" />\n',
+            ),
+        ]
+        findings, _urls, ips, _doc_urls = gh_audit.analyze_baseline_files(files)
+        self.assertEqual(ips, ["203.0.113.42"])
+        eye = [f for f in findings if f.file.endswith("ic_eye.xml") and f.category == "long-obfuscated-line"]
+        bad = [f for f in findings if f.file.endswith("ic_bad.xml") and f.category == "long-obfuscated-line"]
+        self.assertEqual(len(eye), 1)
+        self.assertEqual(eye[0].severity, "INFO")
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0].severity, "HIGH")
+
+    def test_zero_prefix_ips_in_network_context(self):
+        for expression in ('host = "0.0.55.73"', 'connect("0.0.55.73")', '"https://0.0.55.73/api"'):
+            with self.subTest(expression=expression):
+                self.assertEqual(gh_audit.analyze_baseline_files([("Client.java", expression)])[2],
+                                 ["0.0.55.73"])
+
+    def test_baseline_coverage_lists_oversized_files(self) -> None:
+        stats = gh_audit._scan_stats()
+        paths = [f"huge_{i}.txt" for i in range(21)]
+        items = [{"path": path, "size": 100000} for path in paths]
+        items.append({"path": "small.txt", "size": 10})
+
+        class DummyClient:
+            def get_file_text(self, repo, path, sha):
+                return "ok\n"
+        gh_audit._collect_baseline_snapshot(DummyClient(), "acme/demo", "deadbeef", items, stats)
+        self.assertEqual(stats["oversized"], 21)
+        self.assertEqual(stats["oversized_files"], paths[:20])
 
 
 if __name__ == "__main__":
