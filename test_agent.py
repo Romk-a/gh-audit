@@ -228,6 +228,26 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(summary["review_id"])
         self.assertEqual(self.agent.get_audit_history(self.entry.repo)["items"][0]["error"], "offline")
 
+    def test_ok_versions_same_commit_different_tag(self):
+        self.client.get_latest_target.return_value = {"sha": "1"*40, "tag": "v2", "assets": []}
+        result = self.agent.check_updates(only_actionable=True)
+        self.assertEqual(result["ok_versions"], {
+            "owner/demo": {"track": "releases", "audited_sha": "1"*40,
+                           "audited_tag": "v1", "latest_tag": "v2"},
+        })
+        self.assertEqual(result["items"], [])
+        self.assertNotIn("ok_versions", self.agent.check_updates())
+
+    def test_ok_versions_branch_without_audited_tag(self):
+        cfg = self.cfg.parent / "branch.json"
+        entry = core.ProjectEntry("owner/demo", track="branch:main", audited_sha="1"*40)
+        core.save_projects(cfg, [entry])
+        self.client.get_latest_target.return_value = {"sha": "1"*40, "tag": "main", "assets": []}
+        result = gh_agent.Agent(cfg, self.client).check_updates(only_actionable=True)
+        self.assertEqual(result["ok_versions"], {
+            "owner/demo": {"track": "branch:main", "audited_sha": "1"*40},
+        })
+
     def test_overview_batch_diffs_compaction_and_lockfile_summary(self):
         cfg2 = self.cfg.parent / "token_efficient.json"
         up_entry = core.ProjectEntry("owner/update", audited_tag="v1", audited_sha="1"*40, trusted_authors=["alice"])
@@ -285,6 +305,10 @@ class AgentTests(unittest.TestCase):
         res = ag.check_updates(limit=10, only_actionable=True, include_overview=True)
         self.assertEqual(res["ok_count"], 1)
         self.assertEqual(res["ok_repos"], ["owner/clean"])
+        self.assertEqual(
+            res["ok_versions"],
+            {"owner/clean": {"track": "releases", "audited_tag": "v1", "audited_sha": "1"*40}},
+        )
         # OK repos are NOT persisted to SQLite when only_actionable=True
         self.assertEqual(ag.get_audit_history("owner/clean")["total"], 0)
         self.assertEqual(len(res["items"]), 1)

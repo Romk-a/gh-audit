@@ -457,16 +457,31 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
     def check_updates(self, offset: int = 0, limit: int = 5, only_actionable: bool = False,
                       include_overview: bool = False, local_git: bool | str = "auto",
                       format: str = "compact", max_chars: int = 8000) -> dict[str, Any]:
-        """Check a page of tracked projects online and save audit results locally. Use only_actionable to skip saving OK projects. For one repository use audit_project."""
+        """Check a page of tracked projects online and save results locally. For one repository use audit_project.
+
+        With only_actionable, OK projects appear in ok_repos without saving. ok_versions maps each
+        to track, audited_sha and optional audited_tag. It includes latest_tag when both tags exist and differ.
+        """
         self._options(local_git, include_overview, format, max_chars)
         if type(only_actionable) is not bool:
             raise ValueError("Expected boolean only_actionable")
         batch = page(core.load_projects(self.config), offset, limit, gh_tools.page_limit("check_updates"))
-        items, ok_repos, pending = [], [], {}
+        items, ok_repos, ok_versions, pending = [], [], {}, {}
         for entry in batch["items"]:
             report, patches = self._audit_raw(entry, local_git)
             if only_actionable and report["status"] == "OK":
                 ok_repos.append(entry.repo)
+                version = {
+                    k: v for k, v in (
+                        ("track", entry.track),
+                        ("audited_tag", report.get("audited_tag") or entry.audited_tag),
+                        ("audited_sha", report.get("audited_sha") or entry.audited_sha),
+                    ) if v
+                }
+                latest_tag = report.get("latest_tag")
+                if latest_tag and version.get("audited_tag") and latest_tag != version["audited_tag"]:
+                    version["latest_tag"] = latest_tag
+                ok_versions[entry.repo] = version
                 if issues := self._pending(entry.repo):
                     pending[entry.repo] = issues
                 continue
@@ -478,6 +493,8 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
         if only_actionable:
             if pending:
                 batch["ok_pending"] = pending
+            if ok_versions:
+                batch["ok_versions"] = ok_versions
             batch.update(ok_count=len(ok_repos), ok_repos=ok_repos)
         return {**batch, "items": items}
 

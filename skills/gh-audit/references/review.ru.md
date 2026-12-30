@@ -15,7 +15,9 @@ description: Проверяй обновления отслеживаемых Gi
 
 ## Выбор проверки (минимум ходов и токенов)
 
-- **Для всех проектов (1 вызов):** `check_updates(limit=20, only_actionable=true, include_overview=true)` (следуй `next_offset` до null). `OK`-проекты возвращаются в `ok_repos` без засорения SQLite, а для каждого обновления сразу приходят `audit_id`, `review_id`, `has_trusted_authors`, `added_urls`, `added_ips` и `overview` (`commits` с полем `trusted`, `findings`, `changed_files` с полем `kind`).
+- **Для всех проектов** вызови `check_updates(limit=20, only_actionable=true, include_overview=true)` и следуй `next_offset` до null. Для каждого обновления доступны `audit_id`, `review_id`, `has_trusted_authors`, `added_urls`, `added_ips` и `overview` (`commits` с полем `trusted`, `findings`, `changed_files` с полем `kind`).
+  - Проекты со статусом `OK` перечислены в `ok_repos` без сохранения новой проверки в SQLite. Проверь открытые вопросы в `ok_pending`.
+  - Для каждого такого проекта возьми из `ok_versions[repo]` режим отслеживания `track`, проверенный `audited_sha` и, если есть, `audited_tag`. Если последний тег отличается от проверенного при том же SHA, ответ также содержит `latest_tag`. Укажи оба тега и общий SHA.
 - **Для одного проекта:** `audit_project(repo, include_overview=true)` (или `get_audit_history(repo)` → `get_review_summary(audit_id, include_overview=true)` для офлайн-разбора).
 - Сохрани `audit_id` запуска и не смешивай доказательства разных `audit_id`. `review_id` связывает ручное подтверждение с версией и метаданными, но не даёт агенту права менять доверие.
 - При ERROR укажи причину и пробел в проверке. При TAMPERED_TAG выясни, сдвинулся ли тег или изменились ассеты. При UNAUDITED укажи coverage, число проверенных файлов и исключения. В старых отчётах покрытие может быть неизвестно. В режиме local_git="auto" небольшие baseline сканируются через Git, для обновлений Git дополняет неполные ответы API.
