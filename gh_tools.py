@@ -99,13 +99,18 @@ COMMON = {
 }
 
 CHAR_PAGES = {"get_file_content", "get_file_lines", "get_file_diff", "get_diffs", "get_external_review"}
+FILE_FILTERS = {
+    "author": "Select files by saved commit author (login or name, case-insensitive). Requires local Git cache.",
+    "commit": "Select files by unique SHA prefix (7–40 hex digits). Requires local Git cache.",
+}
 OVERRIDES = {
     "add_project": {"repo": "GitHub owner/repo or a GitHub, Forgejo or Gitea URL to start tracking."},
     "get_review_notes": {"audit_id": "Optional saved audit ID for this repository. Omit for all reviews."},
     "get_changed_functions": {"side": "base, target or both revisions."},
     "get_findings": {"path": "Exact path to filter findings. Empty selects all files.",
                      "side": "base, target, or empty for both sides."},
-    "get_diffs": {"offset": "Zero-based character offset. Leave at zero when using cursor."},
+    "get_changed_files": FILE_FILTERS,
+    "get_diffs": {**FILE_FILTERS, "offset": "Zero-based character offset. Leave at zero when using cursor."},
     "search_files": {"max_chars": f"Page character budget, {SEARCH_MIN}–{MAX_CHARS}."},
     "get_source_files": {"paths": "1–12 repository-relative paths.",
                          "offset": "Zero-based character offset applied to each file.",

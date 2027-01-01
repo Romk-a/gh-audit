@@ -574,12 +574,52 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
                             break
         return paged
 
-    def get_changed_files(self, audit_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        """List risk-ranked paths, change counts and patch availability offline. Use get_diffs for the underlying text."""
-        files = [
-            {**f, "kind": f.get("kind") or core.classify_file_kind(f["filename"])}
-            for f in self._report(audit_id)["files_summary"]
-        ]
+    def _commit_paths(self, report, author, commit):
+        if not isinstance(author, str) or not isinstance(commit, str):
+            raise ValueError("author and commit must be strings")
+        author, commit = author.strip().casefold(), commit.strip().lower()
+        if not author and not commit:
+            return None
+        if commit and not re.fullmatch(r"[0-9a-f]{7,40}", commit):
+            raise ValueError("commit must be a 7–40 character hex SHA")
+        commits = report.get("commits", [])
+        if (report.get("total_commits") or 0) > len(commits):
+            raise ValueError("Incomplete audit commit list; run audit_project with local_git=true")
+        authors = {}
+        for cm in commits:
+            sha = (cm.get("sha") or "").lower()
+            if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise ValueError("Invalid commit SHA in saved audit")
+            authors[sha] = (cm.get("author") or "").casefold()
+        matches = {sha for sha in authors if sha.startswith(commit)}
+        if commit and len(matches) > 1:
+            raise ValueError("Ambiguous commit prefix in audit; use a longer SHA")
+        if author:
+            matches = {sha for sha in matches if authors[sha] == author}
+        if not matches:
+            return {}
+        revisions = list(authors)
+        # GitHub compare returns oldest first, unlike local git log and recent commits.
+        if report["status"] != "UNAUDITED" and report.get("diff_source") == "github-api":
+            revisions.reverse()
+        return self.cache.matching_paths(report["repo"], revisions, matches)
+
+    def get_changed_files(self, audit_id: str, offset: int = 0, limit: int = 20,
+                          author: str = "", commit: str = "") -> dict[str, Any]:
+        """List risk-ranked files offline. Git filters select files by matched_commits.
+        Counts and scores cover the entire audit, including changes by other authors.
+        """
+        report = self._report(audit_id)
+        allowed = self._commit_paths(report, author, commit)
+        files = []
+        for f in report["files_summary"]:
+            name = f["filename"]
+            if allowed is not None and name not in allowed:
+                continue
+            row = {**f, "kind": f.get("kind") or core.classify_file_kind(name)}
+            if allowed is not None:
+                row["matched_commits"] = allowed[name]
+            files.append(row)
         return page(files, offset, limit)
 
     @staticmethod
@@ -817,8 +857,13 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
     def get_diffs(self, audit_id: str, kinds: str = "build,code,lockfile",
                   paths: list[str] | None = None, context_lines: int = 1,
                   offset: int = 0, limit: int | None = None, min_risk_score: int = 0,
-                  cursor: str = "", line_numbers: bool = False, compact: bool = False) -> dict[str, Any]:
-        """Read multiple stored patches or baseline snapshots offline. Use compact=true for page-local file lists and skipped_reasons. Follow next_cursor with unchanged filters. Use get_file_content for missing source."""
+                  cursor: str = "", line_numbers: bool = False, compact: bool = False,
+                  author: str = "", commit: str = "") -> dict[str, Any]:
+        """Read stored patches or baseline snapshots offline. Follow next_cursor with unchanged filters.
+        Git filters select files only. matched_commits identifies matching revisions for each file.
+        Patches cover the entire audit and can include other authors. Use compact=true for page-local
+        file lists and skipped_reasons. Use get_file_content for missing source.
+        """
         if type(compact) is not bool:
             raise ValueError("Expected boolean compact")
         adaptive = limit is None
@@ -836,7 +881,17 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
 
         report = self._report(audit_id)
         baseline = report["status"] == "UNAUDITED"
+        allowed = self._commit_paths(report, author, commit)
         selected, skipped = self._select(report, kinds, paths, min_risk_score)
+        if allowed is not None:
+            kept = []
+            for f in selected:
+                if f["filename"] in allowed:
+                    kept.append(f)
+                else:
+                    skipped.append({"filename": f["filename"], "kind": f["kind"], "reason": "filtered_commit",
+                                    "status": f.get("status"), "risk_score": f.get("risk_score", 0)})
+            selected = kept
         if cursor and (offset or not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,12}", cursor)):
             raise ValueError("Use next_cursor without offset")
         index, pos = map(int, cursor.split(":")) if cursor else (0, 0)
@@ -892,9 +947,14 @@ class Agent(gh_inventory.Inventory, gh_evidence.Evidence):
             counts = dict(included_count=len(selected), skipped_count=len(skipped),
                           skipped_reasons=dict(Counter(f["reason"] for f in skipped)))
             selected, skipped = visible, []
+        included = [{k: f.get(k, 0) for k in ("filename", "kind", "status", "additions",
+                                             "deletions", "risk_score")} for f in selected]
+        if allowed is not None:
+            counts["filter_scope"] = "files_only"
+            for row in included:
+                row["matched_commits"] = allowed[row["filename"]]
         return {**counts, "baseline": baseline, "line_numbers": line_numbers, "context_lines": context_lines,
-                "included_files": [{k: f.get(k, 0) for k in ("filename", "kind", "status", "additions",
-                                                              "deletions", "risk_score")} for f in selected],
+                "included_files": included,
                 "skipped_files": skipped, "items": "".join(chunks), "total": total,
                 "next_cursor": next_cursor, "next_offset": offset + limit if offset + limit < total else None}
 

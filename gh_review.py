@@ -53,8 +53,9 @@ def numbered(raw, baseline):
 RULES = {
     "destructive-file-operation": r"\b(?:unlink|remove|rmtree|(?:os|fs|Path)\.replace|rename|truncate|removeSync|unlinkSync|removeAll)\s*\(",
     "permission-change": r"\b(?:f?chmod|chown|umask|setPermissions|setfacl)\b|\bmode\s*=\s*0o",
-    "auth-behavior-change": r"(?:oauth|unified_login|authenticat|authoriz|login|session_flag|require_auth)",
-    "network-destination-change": r"(?:https?://|\b(?:connect|fetch|urlopen|requests\.\w+|axios\.\w+)\s*\(|\b(?:endpoint|base_url|host)\s*=)",
+    "auth-behavior-change": (r"(?:oauth|unified_login|authenticat|authoriz|session_flag|require_auth|"
+                             r"\blogin|_login|(?-i:Login|LogIn|LOGIN))"),
+    "network-destination-change": r"(?:https?://|\b(?:connect|fetch|urlopen|requests\.\w+|axios\.\w+)\s*\(|\b(?:endpoint|base_url|host)\s*=(?!=))",
     "binary-modification": r"\b(?:pack_into|write_bytes|mmap|WriteProcessMemory|patch_bytes|binary_patch)\s*\(|\.write\(\s*(?:edit_fix|patch|opcode|fix)\b",
 }
 RULES = {k: re.compile(v, re.I) for k, v in RULES.items()}
@@ -181,6 +182,27 @@ _JVM_DESTRUCTIVE_RE = re.compile(
 )
 
 
+_JVM_UI_HOST_RE = re.compile(
+    r"\b(?:FrameLayout|LinearLayout|RelativeLayout|ConstraintLayout|CoordinatorLayout|"
+    r"ViewGroup|View|TextView|EditText|Activity|Fragment|Dialog|Context|Window)\s+host\s*="
+)
+_SELF_HOST_ASSIGN_RE = re.compile(r"^(?:this\.)?host\s*=\s*host\s*;?$")
+_WORD_LIST_RE = re.compile(r'^(?:"[A-Za-z0-9_.\-]{1,20}"\s*,\s*){3,}"[A-Za-z0-9_.\-]{1,20}"\s*,?$')
+_KEYWORDS_CALL_RE = re.compile(r'^\.keywords\s*\("[^"]+"\)\s*;?$')
+# Only compare complete, simple calls in the same replacement block. Quoted
+# names, declarations, changed receivers and different arguments are not evidence.
+_ROLLBACK_CALL = re.compile(
+    r"(?:(?:[\w<>,.\[\] ]{1,160}\s)?\w+\s*=\s*)?"
+    r"(?P<receiver>(?:\w+\.)*)(?P<name>\w+)\s*\((?P<args>[\w.,\s]*)\)\s*;?"
+)
+
+
+def _rollback_call(text):
+    call = _ROLLBACK_CALL.fullmatch(text)
+    if call and ROLLBACK.search(call["name"]):
+        return call["receiver"], call["name"], "".join(call["args"].split())
+
+
 def _rollback(text, path):
     if not ROLLBACK.search(text):
         return False
@@ -216,6 +238,9 @@ def behavior(raw, path="", move_index=None):
     changed = {"added": [], "removed": []}
     scopes = {"added": {}, "removed": {}}
     bodies = {"added": [], "removed": []}
+    block = 0
+    removed_calls = {}
+    replacements = {}
 
     def finish_hunk():
         for side, body in bodies.items():
@@ -224,6 +249,8 @@ def behavior(raw, path="", move_index=None):
             body.clear()
 
     for kind, old, new, text in lines(raw, False):
+        if kind in ("header", "context"):
+            block += 1
         if python:
             if kind == "header":
                 finish_hunk()
@@ -234,6 +261,14 @@ def behavior(raw, path="", move_index=None):
         text = text.strip()
         if kind in changed and text and not text.startswith(("#", "//", "/*")):
             changed[kind].append((old or new, text))
+            if ROLLBACK.search(text) and (call := _rollback_call(text)):
+                receiver, name, args = call
+                key = (block, receiver, args)
+                if kind == "removed":
+                    removed_calls[old] = (key, name)
+                else:
+                    # Multiple candidates are ambiguous. Keep the higher severity.
+                    replacements[key] = name if key not in replacements else None
             if move_index is not None:
                 move_index.record(path, kind, old or new, text)
     finish_hunk()
@@ -264,9 +299,15 @@ def behavior(raw, path="", move_index=None):
                         signal(category, number, kind)
                     continue
                 if pattern.search(text):
-                    if (category == "auth-behavior-change" and localized_json
-                            and _TRANSLATION_PAIR.fullmatch(text)):
+                    if (category == "auth-behavior-change" and (
+                            (localized_json and _TRANSLATION_PAIR.fullmatch(text))
+                            or _WORD_LIST_RE.fullmatch(text)
+                            or _KEYWORDS_CALL_RE.fullmatch(text))):
                         continue
+                    if category == "network-destination-change" and path.endswith((".java", ".kt")):
+                        # Keep other network operations on the same line.
+                        if _SELF_HOST_ASSIGN_RE.fullmatch(text) or not pattern.search(_JVM_UI_HOST_RE.sub("", text)):
+                            continue
                     signal(category, number, kind)
             if SECRET.search(text) and STORE.search(text):
                 signal("credential-storage", number, kind)
@@ -278,7 +319,14 @@ def behavior(raw, path="", move_index=None):
                 if CHECK.search(text) and not (localized_json and _TRANSLATION_PAIR.fullmatch(text)):
                     signal("security-check-removed", number, kind, "HIGH")
                 if _rollback(text, path):
-                    signal("rollback-removed", number, kind, "HIGH")
+                    key, name = removed_calls.get(number, (None, ""))
+                    replacement = replacements.get(key)
+                    renamed = (replacement and not ROLLBACK.fullmatch(name)
+                               and replacement.startswith(name)
+                               and re.match(r"[A-Z_]", replacement[len(name):]))
+                    if renamed:
+                        del replacements[key]
+                    signal("rollback-removed", number, kind, "MEDIUM" if renamed else "HIGH")
             elif re.search(r"\b(?:verify|verify_ssl|check_hostname|require_auth)\s*[:=]\s*(?:false|0)\b", text, re.I):
                 signal("security-check-disabled", number, kind, "HIGH")
     if len(stores) > 1 and (

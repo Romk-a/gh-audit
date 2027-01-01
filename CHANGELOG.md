@@ -1,5 +1,13 @@
 # Release history
 
+## 1.4.0
+
+- Filter `get_changed_files` and `get_diffs` by author or unique commit SHA prefix using the local Git cache. Each selected file lists matching commits. Patches and scores still cover the full audit, including changes by other authors.
+- Follow Git-detected renames and preserve whitespace in paths. Report ambiguous commit prefixes and incomplete commit lists.
+- Show audited versions for unchanged projects in `check_updates(only_actionable=true)`. Include the latest tag when it differs from the audited tag at the same SHA.
+- Group repeated commit origin warnings by author and flag. Reduce false alarms from UI variables, keyword lists and version comments while retaining authentication and network signals.
+- Lower rollback removal severity only for a likely renamed call with the same receiver and arguments in the same change block.
+
 ## 1.3.1
 
 - Show missing finding snippets from saved baseline snapshots and both sides of a diff. Look up only lines requested on the current page.

@@ -567,7 +567,7 @@ _PACKAGE_ID_RE = re.compile(r"""["'](?:com|org|net|io|app|me|de|ru|uz|tw|xyz|top
 _ANDROID_VECTOR_PATH_RE = re.compile(r"(?:^|/)res/drawable[^/]*/[^/]+\.xml$", re.IGNORECASE)
 
 
-def _is_version_like_ip(text: str, start: int, end: int) -> bool:
+def _is_version_like_ip(text: str, start: int, end: int, *, comment: bool = False) -> bool:
     """Return True when an IPv4-shaped match sits in an obvious software-version context."""
     # Substring of a longer dotted number (e.g. 460.0.0.30.74 or 1.2.3.4.5) is a version, not IPv4.
     if (start >= 2 and text[start - 1] == "." and text[start - 2].isdigit()) or (
@@ -578,6 +578,8 @@ def _is_version_like_ip(text: str, start: int, end: int) -> bool:
     after = text[end:end + 24]
     if re.search(r"(?i)\b(?:https?://|(?:host|ip|addr|server|proxy|endpoint|connect|socket|bind)\b)", before):
         return False
+    if comment and re.search(r"(?i)\b(?:telegram|telegraph|beta|alpha|rc|build|client|sdk)\s+$", before):
+        return True
     if text.startswith("0.0.", start):
         return True
     if re.search(r"(?:^|[\s\"'(=:])[vV]$", before):
@@ -710,7 +712,9 @@ def _scan_code_lines(
         if not doc_or_test:
             for ip_m in RAW_IP_RE.finditer(text):
                 ip = ip_m.group(0)
-                if ip not in BENIGN_IPS and not ip.startswith("127.") and not _is_version_like_ip(text, ip_m.start(), ip_m.end()):
+                if ip in BENIGN_IPS or ip.startswith("127."):
+                    continue
+                if not _is_version_like_ip(text, ip_m.start(), ip_m.end(), comment=comment):
                     seen_ips.setdefault(ip, None)
 
 
@@ -804,6 +808,7 @@ def analyze_compare_payload(
     commits = compare_data.get("commits", [])
     unsigned_count = 0
     new_authors: set[str] = set()
+    origin_flag_groups: dict[tuple[str, str], list[str]] = {}
 
     for c in commits:
         author_login = (c.get("author") or {}).get("login")
@@ -818,11 +823,21 @@ def analyze_compare_payload(
         if trusted and not (candidates & trusted):
             new_authors.add(identity)
         origin = _origin(c, trusted)
+        sha12 = c.get("sha", "")[:12]
         for flag in origin["origin_flags"]:
-            findings.append(Finding("INFO" if flag == "unlinked-identity" else "MEDIUM",
-                                    flag, "<commits>", None, f"{c.get('sha', '')[:12]} {identity}: {flag}"))
+            origin_flag_groups.setdefault((identity, flag), []).append(sha12)
         if origin["signature_status"] == "unsigned":
             unsigned_count += 1
+
+    for (identity, flag), shas in origin_flag_groups.items():
+        sev = "INFO" if flag == "unlinked-identity" else "MEDIUM"
+        if len(shas) == 1:
+            msg = f"{shas[0]} {identity}: {flag}"
+        else:
+            sample = ", ".join(shas[:3])
+            suffix = f", +{len(shas) - 3} more" if len(shas) > 3 else ""
+            msg = f"{len(shas)} commit(s) by {identity}: {flag} ({sample}{suffix})"
+        findings.append(Finding(sev, flag, "<commits>", None, msg))
 
     if new_authors:
         findings.append(
@@ -1300,6 +1315,51 @@ class LocalGitCache:
         if res.returncode != 0:
             raise GitHubError(f"git {' '.join(args[:3])} failed: {res.stderr.strip() or res.stdout.strip()}")
         return res.stdout
+
+    def matching_paths(self, repo: str, revisions: list[str], matching: set[str]) -> dict[str, list[str]]:
+        """Map filenames to matching SHAs, following Git-detected renames newest first."""
+        directory = self.repo_dir(repo)
+        if not directory.is_dir():
+            raise ValueError("Missing local git cache; run audit_project with local_git=true")
+        # No implicit fetches from partial clones, replacements or user-configured signatures.
+        args = ["--no-replace-objects", "-c", "protocol.allow=never", "log",
+                "--no-show-signature", "--no-decorate", "--format=%x00%H", "-z",
+                "--name-status", "-M", "--diff-merges=first-parent"]
+        aliases, paths = {}, {}
+        # Saved local logs and recent baseline samples are newest first. Process
+        # only saved revisions and bound argv even for very long comparisons.
+        for start in range(0, len(revisions), 128):
+            batch = revisions[start:start + 128]
+            try:
+                raw = self._run_git(args + ["--no-walk=unsorted", *batch, "--"], cwd=directory)
+            except GitHubError as exc:
+                raise ValueError("Cannot read local git cache offline; refresh with local_git=true") from exc
+            fields = iter(raw.split("\0"))
+            sha = None
+            seen = set()
+            for field in fields:
+                if not field:
+                    sha = next(fields, None)
+                    if sha is None:
+                        break
+                    seen.add(sha)
+                    continue
+                status = field.lstrip("\n")
+                old = next(fields, None)
+                name = next(fields, None) if status.startswith("R") else old
+                if not old or not name or not sha:
+                    raise ValueError("Malformed local git name-status output")
+                target = aliases.get(name, name)
+                if old != name:
+                    aliases[old] = target
+                    aliases.pop(name, None)
+                elif status == "A":
+                    aliases.pop(name, None)
+                if sha in matching:
+                    paths.setdefault(target, []).append(sha)
+            if seen != set(batch):
+                raise ValueError("Incomplete local git commit history")
+        return paths
 
     def cached_source(self, repo: str, sha: str, path: str) -> str | None:
         """Read a small pinned source blob without fetching missing partial-clone objects."""

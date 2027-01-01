@@ -1,6 +1,8 @@
 """Offline behavior, parser and persistent review regressions."""
 import difflib
 import importlib.util
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -474,3 +476,160 @@ class App {
                          self.agent.get_changed_functions(key, "Guard.java")["items"][0]["target"])
         with self.assertRaises(ValueError):
             self.agent.get_changed_functions(key, "Guard.java", cross_file=True, include_callers=False)
+
+
+class AuditNoiseRegressionTests(unittest.TestCase):
+    def test_auth_and_network_false_positives_suppressed(self):
+        added = (
+            "if (isDialogInFilter(df, dialogId)) {\n"
+            '"login", "tg", "gl", "gd", "is",\n'
+            '.keywords("clean url link privacy login phishing")\n'
+            "if (host == null) return false;\n"
+            "FrameLayout host = (FrameLayout) et.getParent();\n"
+            "this.host = host;\n"
+        )
+        self.assertEqual(gh_review.behavior(diff("", added), "Foo.java"), [])
+
+    def test_ui_host_does_not_hide_network_changes(self):
+        for text in ('FrameLayout host = view; connect(address);',
+                     'View host = root; api.host = address;'):
+            self.assertIn(("MEDIUM", "network-destination-change", 1, "added"),
+                          gh_review.behavior(diff("", text + "\n"), "Foo.java"))
+
+    def test_rollback_same_file_rename_downgraded_to_medium(self):
+        raw = diff(
+            "restoreLocalPinsInDialogsResponse(account, tlDialogs, true);\n",
+            "Map<Long, Integer> r = restoreLocalPinsInDialogsResponseCollecting(account, tlDialogs, true);\n",
+        )
+        self.assertEqual(gh_review.behavior(raw, "LocalPinnedChats.java"),
+                         [("MEDIUM", "rollback-removed", 1, "removed")])
+
+    def test_telegraph_version_comment_not_added_ip(self):
+        payload = {"commits": [], "files": [{"filename": "A.java", "status": "modified",
+                   "patch": diff("", "// Telegraph 13.4.6.3 reorders parameters\n")}]}
+        _, _, ips, _ = core.analyze_compare_payload(payload)
+        self.assertEqual(ips, [])
+
+    def test_signature_findings_grouped_per_author_and_flag(self):
+        def cm(sha, author):
+            return {"sha": sha, "author": {"login": author},
+                    "commit": {"author": {"name": author, "email": ""},
+                               "verification": {"verified": False, "reason": "signature_present"}}}
+        payload = {"commits": [cm("a" * 40, "dev"), cm("b" * 40, "dev"), cm("c" * 40, "dev")], "files": []}
+        findings, _, _, _ = core.analyze_compare_payload(payload, trusted_authors=["dev"])
+        sig = [f for f in findings if f.category == "signature-signature_present"]
+        self.assertEqual(len(sig), 1)
+        self.assertIn("3 commit(s) by dev", sig[0].message)
+
+    def test_auth_identifiers_retained(self):
+        for text in ("isAuthenticated()", "checkAuthorization(user)", "OAuth2Client client",
+                     "userLogin()", "user_login()", "require_auth(user)"):
+            with self.subTest(text=text):
+                signals = gh_review.behavior(diff(text + ";\n", ""), "Guard.java")
+                self.assertIn(("MEDIUM", "auth-behavior-change", 1, "removed"), signals)
+
+    def test_rollback_removal_needs_matching_call(self):
+        for added in ('log("restorePins(account)");', '/* restorePinsNew(account); */',
+                      'restorePinsNew(other);', 'other.restorePinsNew(account);',
+                      'void restorePinsNew(Account a) {', 'restorePinsDisabled = true;'):
+            with self.subTest(added=added):
+                signals = gh_review.behavior(diff("restorePins(account);\n", added + "\n"), "Store.java")
+                self.assertIn(("HIGH", "rollback-removed", 1, "removed"), signals)
+        for before, after in [('rollback();\n', 'log("rollback removed");\n'),
+                              ('restorePins(account);\nkeep();\n', 'keep();\nrestorePinsNew(account);\n')]:
+            self.assertIn(("HIGH", "rollback-removed", 1, "removed"),
+                          gh_review.behavior(diff(before, after), "Store.java"))
+
+    def test_client_ips_retained(self):
+        for line in ('client = "203.0.113.42";', 'client.get("203.0.113.42");',
+                     'sdk = "203.0.113.42";', '// Telegram host 203.0.113.42'):
+            with self.subTest(line=line):
+                self.assertEqual(core.analyze_baseline_files([("App.java", line)])[2], ["203.0.113.42"])
+
+
+class GitFileFilterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = Path(tmp.name) / "projects.json"
+        self.repo = "owner/repo"
+        core.save_projects(cfg, [core.ProjectEntry(self.repo)])
+        cache = core.LocalGitCache(cache_dir=Path(tmp.name))
+        self.directory = cache.repo_dir(self.repo)
+        self.agent = gh_agent.Agent(cfg, None, cache=cache)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Tester", "-c", "user.email=t@example.org",
+             "-c", "commit.gpgsign=false", *args], cwd=self.directory, text=True).strip()
+
+    def save(self, commits, files, source="local-git"):
+        report = dict(repo=self.repo, commits=commits, status="UPDATE", diff_source=source,
+                      files_summary=[dict(filename=name, status="added", has_patch=True) for name in files],
+                      assets=[], findings=[])
+        return self.agent.db.save(report, files)["audit_id"]
+
+    def test_filters_preserve_paths_renames_and_page_contract(self):
+        self.directory.mkdir()
+        self.git("init", "-q")
+        names = [" leading.py", "shared.py"]
+        if os.name != "nt":
+            names.extend(["tab\tfile.py", "multi\nline.py"])
+        for name in names + ["before.py"]:
+            (self.directory / name).write_text(repr(name) + "\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first")
+        alice = dict(sha=self.git("rev-parse", "HEAD"), author="Alice")
+        self.git("mv", "before.py", "after.py")
+        (self.directory / "shared.py").write_text("alice\nbob\n", encoding="utf-8")
+        (self.directory / "other.py").write_text("bob\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "second")
+        bob = dict(sha=self.git("rev-parse", "HEAD"), author="Bob")
+        files = {n: diff("", (self.directory / n).read_text(encoding="utf-8"))
+                 for n in names + ["after.py", "other.py"]}
+        key = self.save([bob, alice], files)
+        self.assertEqual(self.agent.get_changed_files(key, 1, 1)["items"][0]["filename"], "shared.py")
+        filters = dict(author="ALICE", commit=alice["sha"][:10].upper())
+        rows = self.agent.get_changed_files(key, **filters)["items"]
+        self.assertEqual([r["filename"] for r in rows], names + ["after.py"])
+        self.assertTrue(all(r["matched_commits"] == [alice["sha"]] for r in rows))
+        self.assertEqual(self.agent.get_changed_files(key, author="Bob", commit=alice["sha"])["total"], 0)
+        full = self.agent.get_diffs(key, **filters)
+        self.assertEqual(full["filter_scope"], "files_only")
+        self.assertIn("+bob", full["items"])
+        self.assertNotIn("other.py", full["items"])
+        cursor, chunks = "", []
+        while True:
+            result = self.agent.get_diffs(key, limit=47, cursor=cursor, compact=True, **filters)
+            self.assertEqual(result["skipped_reasons"], {"filtered_commit": 1})
+            self.assertTrue(all(f["matched_commits"] == [alice["sha"]] for f in result["included_files"]))
+            chunks.append(result["items"])
+            cursor = result["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual("".join(chunks), full["items"])
+        api = self.save([alice, bob], files, "github-api")
+        self.assertEqual(self.agent.get_changed_files(api, author="alice")["items"], rows)
+
+    def test_incomplete_audit_commit_list(self):
+        report = dict(repo=self.repo, commits=[], total_commits=10, status="UPDATE",
+                      files_summary=[], assets=[], findings=[])
+        key = self.agent.db.save(report, {})["audit_id"]
+        with self.assertRaisesRegex(ValueError, "Incomplete audit commit list"):
+            self.agent.get_diffs(key, author="Alice")
+
+    def test_invalid_ambiguous_and_missing_commits(self):
+        commits = [dict(sha="abcdef0" + c*33, author=c) for c in "ab"]
+        key = self.save(commits, {})
+        for prefix in ("abcdef", "zzzzzzz"):
+            with self.assertRaisesRegex(ValueError, "SHA"):
+                self.agent.get_diffs(key, commit=prefix)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.agent.get_changed_files(key, author="a", commit="abcdef0")
+        with self.assertRaisesRegex(ValueError, "Missing local git cache"):
+            self.agent.get_diffs(key, author="a")
+        self.directory.mkdir()
+        self.git("init", "-q")
+        with self.assertRaisesRegex(ValueError, "local git cache"):
+            self.agent.get_changed_files(key, commit=commits[0]["sha"])
